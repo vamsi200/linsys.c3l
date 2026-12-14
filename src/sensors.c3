@@ -3,17 +3,26 @@ import linsys @public;
 import std::io;
 import std::collections::list;
 
+<*
+ Temperature reading and thresholds in degrees Celsius.
+*>
 struct SensorTemperature {
     String name;
     double current;
     double critical;
 }
 
+<*
+ Fan identifier and current speed in revolutions per minute.
+*>
 struct SensorFan {
     String name;
     int current;
 }
 
+<*
+ Battery charge, status, energy, power and estimated seconds remaining.
+*>
 struct SensorBattery {
     String name;
     double percent;
@@ -25,6 +34,9 @@ struct SensorBattery {
     bool power_plugged;
 }
 
+<*
+ Charging state reported by the power supply.
+*>
 enum BatteryStatus {
     UNKNOWN,
     CHARGING,
@@ -166,6 +178,11 @@ fn void SensorPath[].free(self, Allocator allocator) {
 }
 fn void SensorPath.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Read temperature sensors in degrees Celsius.
+ @param allocator : `Allocator for the returned data.`
+ @return `SensorTemperature records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SensorTemperature[]? temperatures(Allocator allocator) => @pool() {
     SensorPath[] paths = get_sensor_paths(allocator)!;
     defer paths.free(allocator);
@@ -191,15 +208,32 @@ fn SensorTemperature[]? temperatures(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorTemperature[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this SensorTemperature value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorTemperature.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Reusable temperature reader. Close it after the final sample.
+*>
 struct SensorPoller {
     SensorPath[] paths;
     List{SensorTemperature} list;
     Allocator allocator;
 }
 
+<*
+ Open a temperature reader. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @return `Open SensorPoller ready for polling.`
+*>
 fn SensorPoller? sensor_poller(Allocator allocator) {
     SensorPath[] paths = get_sensor_paths(allocator)!;
 
@@ -213,6 +247,11 @@ fn SensorPoller? sensor_poller(Allocator allocator) {
     };
 }
 
+<*
+ Pass SensorTemperature[] to the callback. Treat callback data as borrowed for the duration of
+ the call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? SensorPoller.@poll(&self; @body(st)) {
     List{SensorTemperature} next;
     next.init(self.allocator);
@@ -242,6 +281,9 @@ macro void? SensorPoller.@poll(&self; @body(st)) {
     @body(self.list.array_view());
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void SensorPoller.close(&self) {
     self.paths.free(self.allocator);
 
@@ -343,6 +385,11 @@ fn void? parse_sensor_fans(
 fn void FanPath[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 fn void FanPath.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Read fan speeds in RPM.
+ @param allocator : `Allocator for the returned data.`
+ @return `SensorFan records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SensorFan[]? fans(Allocator allocator) => @pool() {
     FanPath[] paths = find_fan_paths(allocator)!;
     defer paths.free(allocator);
@@ -368,15 +415,32 @@ fn SensorFan[]? fans(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorFan[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this SensorFan value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorFan.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Reusable fan speed reader. Close it after the final sample.
+*>
 struct FanPoller {
     FanPath[] paths;
     List{SensorFan} list;
     Allocator allocator;
 }
 
+<*
+ Open a fan speed reader. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @return `Open FanPoller ready for polling.`
+*>
 fn FanPoller? fan_poller(Allocator allocator) {
     FanPath[] paths = find_fan_paths(allocator)!;
 
@@ -390,6 +454,9 @@ fn FanPoller? fan_poller(Allocator allocator) {
     };
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void FanPoller.close(&self) {
     self.paths.free(self.allocator);
     foreach (fan : self.list) {
@@ -399,6 +466,10 @@ fn void FanPoller.close(&self) {
 }
 
 
+<*
+ Pass SensorFan[] to the callback. Treat callback data as borrowed for the duration of the call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? FanPoller.@poll(&self; @body(fp)) {
     List{SensorFan} next;
     next.init(self.allocator);
@@ -423,6 +494,11 @@ macro void? FanPoller.@poll(&self; @body(fp)) {
     @body(self.list.array_view());
 }
 
+<*
+ Read charge percentages, status and available energy data.
+ @param allocator : `Allocator for the returned data.`
+ @return `SensorBattery records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SensorBattery[]? batteries(Allocator allocator) => @pool() {
     Path path        = path::new(tmem, "/sys/class/power_supply")!;
     PathList entries = io::path::ls(tmem, path)!;
@@ -569,14 +645,31 @@ fn SensorBattery[]? batteries(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorBattery[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this SensorBattery value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorBattery.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Power sensor identifier and current reading in watts.
+*>
 struct SensorPower {
     String name;
     double current_watts;
 }
 
+<*
+ Read current power in watts.
+ @param allocator : `Allocator for the returned data.`
+ @return `SensorPower records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SensorPower[]? power(Allocator allocator) => @pool() {
     List{SensorPower} out;
     out.init(allocator);
@@ -651,7 +744,16 @@ fn SensorPower[]? power(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorPower[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this SensorPower value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SensorPower.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 

@@ -10,6 +10,9 @@ import std::os::posix;
 import std::thread;
 import std::collections::maybe;
 
+<*
+ Cumulative processor time by category.
+*>
 struct SystemCpuTimes {
     double user;
     double nice;
@@ -23,22 +26,34 @@ struct SystemCpuTimes {
     double guest_nice;
 }
 
+<*
+ Total and idle ticks used to calculate busy time between samples.
+*>
 struct SystemCpuSnapshot {
     ulong total;
     ulong idle;
 }
 
+<*
+ Logical processor and physical core counts.
+*>
 struct CpuCount {
     int logical;
     int physical;
 }
 
+<*
+ Current, minimum and maximum CPU frequencies in MHz.
+*>
 struct CpuFreq {
     double current;
     double min;
     double max;
 }
 
+<*
+ System context switch, interrupt and optional system call counts.
+*>
 struct CpuStats {
     ulong ctx_switches;
     ulong interrupts;
@@ -46,12 +61,18 @@ struct CpuStats {
     Maybe{ulong} syscalls;
 }
 
+<*
+ Average system load over one, five and fifteen minutes.
+*>
 struct LoadAvg {
     double one;
     double five;
     double fifteen;
 }
 
+<*
+ Processor identification, clock speed, cache and supported features.
+*>
 struct CpuInfo {
     String vendor;
     String model;
@@ -62,6 +83,9 @@ struct CpuInfo {
     String flags;
 }
 
+<*
+ CPU utilization by category over a sampling interval.
+*>
 struct CpuUsage {
     double user_percent;
     double system_percent;
@@ -69,12 +93,18 @@ struct CpuUsage {
     double iowait_percent;
 }
 
+<*
+ Current and critical temperatures for a thermal zone.
+*>
 struct ThermalZones {
     String sensor;
     double current;
     double critical;
 }
 
+<*
+ Stall percentages over 10, 60 and 300 seconds and cumulative stall time in microseconds.
+*>
 struct PressureMetrics {
     double avg10;
     double avg60;
@@ -84,6 +114,10 @@ struct PressureMetrics {
 
 extern fn CInt getpagesize() @private;
 
+<*
+ Read the system page size in bytes.
+ @return `Page size in bytes, or a fault.`
+*>
 fn ulong? get_page_size() {
     CInt size = getpagesize();
 
@@ -94,6 +128,12 @@ fn ulong? get_page_size() {
     return (ulong)size;
 }
 
+<*
+ Subtract the previous count. A decrease returns PARSE_ERROR.
+ @param previous : `Earlier counter reading.`
+ @param current : `Later reading from the same source.`
+ @return `Counter increase, or PARSE_ERROR if the counter decreased.`
+*>
 fn ulong? counter_delta(ulong previous, ulong current) {
     if (current < previous) {
         return linsys::PARSE_ERROR~;
@@ -161,6 +201,9 @@ fn SystemCpuTimes? parse_cpu_times(String line) @private {
     return ct;
 }
 
+<*
+ Resource pressure when some or all tasks are stalled.
+*>
 struct PressureInfo {
     PressureMetrics some;
     PressureMetrics full;
@@ -207,6 +250,10 @@ fn PressureInfo? parse_psi(String content, String ctx) @private {
     return info;
 }
 
+<*
+ Read CPU pressure stalls.
+ @return `PressureInfo, or a fault.`
+*>
 fn PressureInfo? psi_cpu() => @pool() {
     File file = file::open("/proc/pressure/cpu", "r")!;
     defer (void)file.close();
@@ -214,6 +261,10 @@ fn PressureInfo? psi_cpu() => @pool() {
     return parse_psi(content, "psi_cpu");
 }
 
+<*
+ Read memory pressure stalls.
+ @return `PressureInfo, or a fault.`
+*>
 fn PressureInfo? psi_memory() => @pool() {
     File file = file::open("/proc/pressure/memory", "r")!;
     defer (void)file.close();
@@ -221,6 +272,10 @@ fn PressureInfo? psi_memory() => @pool() {
     return parse_psi(content, "psi_memory");
 }
 
+<*
+ Read I/O pressure stalls.
+ @return `PressureInfo, or a fault.`
+*>
 fn PressureInfo? psi_io() => @pool() {
     File file = file::open("/proc/pressure/io", "r")!;
     defer (void)file.close();
@@ -228,6 +283,10 @@ fn PressureInfo? psi_io() => @pool() {
     return parse_psi(content, "psi_io");
 }
 
+<*
+ Read cumulative CPU time by category.
+ @return `SystemCpuTimes, or a fault.`
+*>
 fn SystemCpuTimes? cpu_times() => @pool() {
     File file = file::open("/proc/stat", "r")!;
     defer (void)file.close();
@@ -241,6 +300,11 @@ fn SystemCpuTimes? cpu_times() => @pool() {
     return parse_cpu_times(line);
 }
 
+<*
+ Read times for each CPU.
+ @param allocator : `Allocator for the returned data.`
+ @return `SystemCpuTimes records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SystemCpuTimes[]? cpu_times_percpu(Allocator allocator) => @pool() {
     File file = file::open("/proc/stat", "r")!;
     defer (void)file.close();
@@ -268,9 +332,22 @@ fn SystemCpuTimes[]? cpu_times_percpu(Allocator allocator) => @pool() {
     return cpus.to_array(allocator);
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SystemCpuTimes[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Provide uniform cleanup for this value, which owns no heap storage.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SystemCpuTimes.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Capture an aggregate utilization sample.
+ @return `SystemCpuSnapshot, or a fault.`
+*>
 fn SystemCpuSnapshot? cpu_snapshot() => @pool() {
     File file = file::open("/proc/stat", "r")!;
     defer (void)file.close();
@@ -308,6 +385,11 @@ fn ulong? cpu_total_ticks(String[] fields) @private {
     return total;
 }
 
+<*
+ Capture samples by CPU.
+ @param allocator : `Allocator for the returned data.`
+ @return `SystemCpuSnapshot records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn SystemCpuSnapshot[]? cpu_snapshot_percpu(Allocator allocator) => @pool() {
     File file = file::open("/proc/stat", "r")!;
     defer (void)file.close();
@@ -342,9 +424,24 @@ fn SystemCpuSnapshot[]? cpu_snapshot_percpu(Allocator allocator) => @pool() {
     return snapshots.to_array(allocator);
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SystemCpuSnapshot[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Provide uniform cleanup for this value, which owns no heap storage.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void SystemCpuSnapshot.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Compute busy percentage between samples. Invalid counter deltas yield zero.
+ @param old : `Earlier CPU sample.`
+ @param new : `Later sample for the same CPU or set of CPUs.`
+ @return `CPU usage as a percentage.`
+*>
 fn double cpu_percent(SystemCpuSnapshot old, SystemCpuSnapshot new) {
     if (new.total <= old.total || new.idle < old.idle) return 0.0;
 
@@ -357,6 +454,11 @@ fn double cpu_percent(SystemCpuSnapshot old, SystemCpuSnapshot new) {
 }
 
 <*
+ Compare corresponding CPUs. Supply matching lengths and CPU order.
+ @param allocator : `Allocator for the returned data.`
+ @param old : `Earlier CPU sample.`
+ @param new : `Later sample for the same CPU or set of CPUs.`
+ @return `Caller-owned busy percentages in input order, or a fault.`
  @require new.len == old.len : "snapshot arrays must be same length"
 *>
 fn double[]? cpu_percent_percpu(
@@ -378,6 +480,10 @@ struct CpuCoreId @private {
     long core_id;
 }
 
+<*
+ Read CPU counts.
+ @return `CpuCount, or a fault.`
+*>
 fn CpuCount? cpu_count() => @pool() {
     Path path        = path::new(tmem, "/sys/devices/system/cpu")!;
     PathList entries = io::path::ls(tmem, path)!;
@@ -429,9 +535,22 @@ fn CpuCount? cpu_count() => @pool() {
     return count;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CpuFreq[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Provide uniform cleanup for this value, which owns no heap storage.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CpuFreq.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Read CPU 0 frequency data in MHz.
+ @return `CpuFreq, or a fault.`
+*>
 fn CpuFreq? cpu_freq() => @pool() {
     CpuFreq cf = { };
 
@@ -455,6 +574,11 @@ fn CpuFreq? cpu_freq() => @pool() {
     return cf;
 }
 
+<*
+ Read frequency data by CPU in MHz.
+ @param allocator : `Allocator for the returned data.`
+ @return `CpuFreq records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn CpuFreq[]? cpu_freq_percpu(Allocator allocator) => @pool() {
     Path path        = path::new(tmem, "/sys/devices/system/cpu")!;
     PathList entries = io::path::ls(tmem, path)!;
@@ -500,6 +624,10 @@ fn CpuFreq[]? cpu_freq_percpu(Allocator allocator) => @pool() {
     return freqs.to_array(allocator);
 }
 
+<*
+ Read kernel CPU and scheduling counters.
+ @return `CpuStats, or a fault.`
+*>
 fn CpuStats? cpu_stats() => @pool() {
     File file = file::open("/proc/stat", "r")!;
     defer (void)file.close();
@@ -547,6 +675,10 @@ fn CpuStats? cpu_stats() => @pool() {
     return stats;
 }
 
+<*
+ Read 1, 5 and 15 minute load averages.
+ @return `LoadAvg, or a fault.`
+*>
 fn LoadAvg? load_avg() => @pool() {
     File file = file::open("/proc/loadavg", "r")!;
     defer (void)file.close();
@@ -567,6 +699,11 @@ fn LoadAvg? load_avg() => @pool() {
     return linsys::UNKNOWN~;
 }
 
+<*
+ Read processor identification and capabilities.
+ @param allocator : `Allocator for the returned data.`
+ @return `CpuInfo records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn CpuInfo[]? cpu_info(Allocator allocator) => @pool() {
     File file = file::open("/proc/cpuinfo", "r")!;
     defer (void)file.close();
@@ -663,7 +800,16 @@ fn CpuInfo[]? cpu_info(Allocator allocator) => @pool() {
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CpuInfo[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this CpuInfo value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CpuInfo.free(self, Allocator allocator) {
     if (self.vendor.len > 0) mem::alloc::free(allocator, self.vendor);
     if (self.model.len > 0) mem::alloc::free(allocator, self.model);
@@ -698,6 +844,11 @@ fn double thermal_critical(String base) @private => @pool() {
     return 0.0;
 }
 
+<*
+ List thermal zone readings.
+ @param allocator : `Allocator for the returned data.`
+ @return `ThermalZones records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn ThermalZones[]? thermal_zones(Allocator allocator) => @pool() {
     Path path        = path::new(tmem, "/sys/class/thermal")!;
     PathList entries = io::path::ls(tmem, path)!;
@@ -787,9 +938,24 @@ fn ThermalZones[]? thermal_zones(Allocator allocator) => @pool() {
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void ThermalZones[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this ThermalZones value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void ThermalZones.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Compute a category breakdown between CPU time samples.
+ @param old : `Earlier CPU sample.`
+ @param new : `Later sample for the same CPU or set of CPUs.`
+ @return `CPU time percentages by category.`
+*>
 fn CpuUsage cpu_usage(SystemCpuTimes old, SystemCpuTimes new) {
     CpuUsage usage = { };
 
@@ -822,6 +988,10 @@ fn CpuUsage cpu_usage(SystemCpuTimes old, SystemCpuTimes new) {
     return usage;
 }
 
+<*
+ Read uptime in seconds.
+ @return `Elapsed seconds since boot, or a fault.`
+*>
 fn double? uptime() {
     @pool() {
         File file = file::open("/proc/uptime", "r")!;
@@ -833,18 +1003,33 @@ fn double? uptime() {
     };
 }
 
+<*
+ Read the host name.
+ @param allocator : `Allocator for the returned data.`
+ @return `Host name in caller-allocated storage, or a fault.`
+*>
 fn String? hostname(Allocator allocator) => @pool() {
     File file = file::open("/proc/sys/kernel/hostname", "r")!;
     defer (void)file.close();
     return linsys::read_file(file)!.trim().copy(allocator);
 }
 
+<*
+ Read the kernel version.
+ @param allocator : `Allocator for the returned data.`
+ @return `Kernel version string in caller-allocated storage, or a fault.`
+*>
 fn String? kernel_version(Allocator allocator) => @pool() {
     File file = file::open("/proc/sys/kernel/osrelease", "r")!;
     defer (void)file.close();
     return linsys::read_file(file)!.trim().copy(allocator);
 }
 
+<*
+ Read PRETTY_NAME from os-release.
+ @param allocator : `Allocator for the returned data.`
+ @return `Distribution display name in caller-allocated storage, or a fault.`
+*>
 fn String? os_release(Allocator allocator) => @pool() {
     File file = file::open("/etc/os-release", "r")!;
     defer (void)file.close();
@@ -860,6 +1045,10 @@ fn String? os_release(Allocator allocator) => @pool() {
     return linsys::NOT_FOUND~;
 }
 
+<*
+ Read the boot timestamp in Unix seconds.
+ @return `Unix timestamp in seconds, or a fault.`
+*>
 fn ulong? boot_time() {
     return read_boot_time();
 }
@@ -877,6 +1066,10 @@ fn ulong? read_boot_time() @private {
     return linsys::PARSE_ERROR~;
 }
 
+<*
+ Get clock ticks per second.
+ @return `Clock ticks per second.`
+*>
 macro ulong clktck() {
     return read_clktck() ?? 100;
 }
@@ -901,6 +1094,9 @@ fn ulong? read_clktck() @private {
     return 100;
 }
 
+<*
+ One logged-in user session.
+*>
 struct Users {
     String name;
     String terminal;
@@ -942,6 +1138,11 @@ fn String? utmp_string(char* value, sz capacity, Allocator allocator) @private =
     return ((String)value[..len]).copy(allocator);
 }
 
+<*
+ List login sessions.
+ @param allocator : `Allocator for the returned data.`
+ @return `Users records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn Users[]? users(Allocator allocator) => @pool() {
     List{Users} result;
     result.init(allocator);
@@ -993,16 +1194,31 @@ fn Users[]? users(Allocator allocator) => @pool() {
     return output;
 }
 
+<*
+ Release the fields owned by this Users value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Users.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
+
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Users[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 
 // Will need to split Cgroups, if it becomes fairly large
+<*
+ Cgroup path, name and associated controllers.
+*>
 struct Cgroup {
     String path;
     String name;
     String[] controllers;
 }
 
+<*
+ Resource usage and limits for a cgroup.
+*>
 struct CgroupInfo {
     String path;
 
@@ -1086,7 +1302,16 @@ fn void? cgroup_walk(Allocator allocator, String path, List{Cgroup}* result) @pr
     }
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Cgroup[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this Cgroup value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Cgroup.free(self, Allocator allocator) {
     mem::alloc::free(allocator, self.path);
     mem::alloc::free(allocator, self.name);
@@ -1098,6 +1323,11 @@ fn void Cgroup.free(self, Allocator allocator) {
     mem::alloc::free(allocator, self.controllers);
 }
 
+<*
+ List cgroup controllers.
+ @param allocator : `Allocator for the returned data.`
+ @return `Cgroup records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn Cgroup[]? cgroups(Allocator allocator) => @pool() {
     List{Cgroup} result;
     result.init(allocator);
@@ -1122,6 +1352,11 @@ fn Cgroup[]? cgroups(Allocator allocator) => @pool() {
     return output;
 }
 
+<*
+ Read cgroup configuration details.
+ @param allocator : `Allocator for the returned data.`
+ @return `CgroupInfo owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn CgroupInfo? cgroup_info(Allocator allocator) => @pool() {
     File file = file::open("/proc/self/cgroup", "r")!;
     defer (void)file.close();
@@ -1191,9 +1426,17 @@ fn CgroupInfo? cgroup_info(Allocator allocator) => @pool() {
     return info;
 }
 
+<*
+ Release the fields owned by this CgroupInfo value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CgroupInfo.free(self, Allocator allocator) {
     if (self.path.len > 0) mem::alloc::free(allocator, self.path);
 }
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void CgroupInfo[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 
 

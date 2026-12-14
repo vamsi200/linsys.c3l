@@ -15,6 +15,9 @@ struct ProcContext @private {
     int dirfd;
 }
 
+<*
+ Process identity, parent ID, name and current state.
+*>
 struct Process {
     int pid;
     int ppid;
@@ -22,6 +25,9 @@ struct Process {
     ProcState state;
 }
 
+<*
+ Process state observed at the time of the query.
+*>
 enum ProcState {
     RUNNING,
     SLEEPING,
@@ -37,6 +43,9 @@ enum ProcState {
     UNKNOWN
 }
 
+<*
+ Virtual address range mapped into a process and its access permissions.
+*>
 struct MemoryMap {
     String address_range;
     char[4] perms;
@@ -46,6 +55,9 @@ struct MemoryMap {
     String pathname;
 }
 
+<*
+ Process details that may be partially populated when individual field reads fail.
+*>
 struct ProcessInfo {
     Process process;
     String exe_path;
@@ -58,6 +70,9 @@ struct ProcessInfo {
     ulong vm_rss;
 }
 
+<*
+ CPU time in seconds spent in user and kernel mode by a task and its children.
+*>
 struct CpuTimes {
     double user;
     double system;
@@ -65,6 +80,9 @@ struct CpuTimes {
     double children_system;
 }
 
+<*
+ Cumulative process I/O operations and byte counts.
+*>
 struct IoCounters {
     ulong read_count;
     ulong write_count;
@@ -72,12 +90,18 @@ struct IoCounters {
     ulong write_bytes;
 }
 
+<*
+ Descriptor number, file path and access mode.
+*>
 struct OpenFile {
     int fd;
     String path;
     String mode;
 }
 
+<*
+ Local and remote socket endpoints, transport protocol and socket state.
+*>
 struct Connection {
     String local_addr;
     int local_port;
@@ -87,6 +111,9 @@ struct Connection {
     Protocol protocol;
 }
 
+<*
+ Transport and address family used to select a Linux socket table.
+*>
 enum Protocol {
     TCP,
     UDP,
@@ -94,6 +121,9 @@ enum Protocol {
     UDP6,
 }
 
+<*
+ Socket state reported by the kernel.
+*>
 enum TcpState {
     ESTABLISHED,
     SYN_SENT,
@@ -109,31 +139,49 @@ enum TcpState {
     UNKNOWN
 }
 
+<*
+ Soft and hard limits for one resource.
+*>
 struct RLimit {
     ulong soft;
     ulong hard;
 }
 
+<*
+ Thread ID and cumulative CPU time.
+*>
 struct ThreadInfo {
     int tid;
     CpuTimes cpu_times;
 }
 
+<*
+ One key and value from a process environment.
+*>
 struct EnvVar {
     String key;
     String value;
 }
 
+<*
+ Named resource limit for a process.
+*>
 struct RLimitEntry {
     String name;
     RLimit limit;
 }
 
+<*
+ Process CPU time and system clock ticks sampled together for utilization calculations.
+*>
 struct CpuSnapshot {
     double proc_time;
     ulong total_time;
 }
 
+<*
+ Process ID and baseline updated by each successful CPU percentage query.
+*>
 struct ProcessPoller {
     int pid;
     CpuSnapshot last_snapshot;
@@ -164,6 +212,11 @@ fn void close_proc_context(ProcContext ctx) @private {
 }
 
 <*
+ Read process identity, paths, credentials and memory details. Individual fields can be missing.
+ Enable field error collection to inspect partial failures.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `ProcessInfo owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn ProcessInfo? info(Allocator allocator, int pid) => @pool() {
@@ -270,6 +323,10 @@ fn ProcessInfo? info(Allocator allocator, int pid) => @pool() {
     return proc;
 }
 
+<*
+ Release the fields owned by this ProcessInfo value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void ProcessInfo.free(self, Allocator allocator) {
     linsys::free_fields(self, allocator);
     linsys::free_fields(self.process, allocator);
@@ -345,6 +402,10 @@ fn Process? proc_helper(Allocator allocator, ProcContext ctx) @private => @pool(
 }
 
 <*
+ Read just the PID, parent, name and state.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Process owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn Process? proc(Allocator allocator, int pid) => @pool() {
@@ -354,7 +415,16 @@ fn Process? proc(Allocator allocator, int pid) => @pool() {
     return proc_helper(allocator, ctx);
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Process[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this Process value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Process.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 fn CFile? open_proc_stream(ProcContext ctx, ZString filename) @private {
@@ -403,6 +473,10 @@ fn String? read_cmdline_helper(Allocator allocator, ProcContext ctx) @private =>
 }
 
 <*
+ Read the command line.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Command line in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String? read_cmdline(Allocator allocator, int pid) => @pool() {
@@ -456,6 +530,10 @@ fn String? read_exe_helper(Allocator allocator, ProcContext ctx) @private {
 }
 
 <*
+ Resolve the executable link.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Executable path in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String? read_exe(Allocator allocator, int pid) {
@@ -465,6 +543,11 @@ fn String? read_exe(Allocator allocator, int pid) {
     return read_exe_helper(allocator, ctx);
 }
 
+<*
+ List visible numeric process IDs.
+ @param allocator : `Allocator for the returned data.`
+ @return `Visible process IDs in caller-allocated storage, or a fault.`
+*>
 fn int[]? list_pids(Allocator allocator) => @pool() {
     List{int} pids;
 
@@ -481,6 +564,9 @@ fn int[]? list_pids(Allocator allocator) => @pool() {
 }
 
 <*
+ Check whether the PID is visible now.
+ @param pid : `Process ID to inspect.`
+ @return `True if the process is currently visible.`
  @require pid > 0 : "pid must be positive"
 *>
 fn bool exists(int pid) => @pool() {
@@ -489,6 +575,10 @@ fn bool exists(int pid) => @pool() {
 }
 
 <*
+ Resolve the working directory.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Working directory path in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String? cwd(Allocator allocator, int pid) {
@@ -513,6 +603,10 @@ fn String? read_environ_helper(Allocator allocator, ProcContext ctx) @private {
 }
 
 <*
+ Read environment key/value pairs.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `EnvVar records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn EnvVar[]? environ(Allocator allocator, int pid) => @pool() {
@@ -541,10 +635,24 @@ fn EnvVar[]? environ(Allocator allocator, int pid) => @pool() {
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void EnvVar[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this EnvVar value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void EnvVar.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
+ Look up one environment variable.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @param key : `Environment variable name.`
+ @return `Variable value in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
  @require key.len > 0 : "key must not be empty"
 *>
@@ -567,6 +675,11 @@ fn String? environ_get(Allocator allocator, int pid, String key) => @pool() {
 }
 
 <*
+ Resolve file descriptor targets, including non-file targets. Release each string before
+ releasing the slice.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Resolved descriptor targets in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String[]? fd_paths(Allocator allocator, int pid) => @pool() {
@@ -625,6 +738,10 @@ fn int[]? fds_helper(Allocator allocator, ProcContext ctx) @private => @pool() {
 }
 
 <*
+ List descriptor numbers.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Descriptor numbers in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn int[]? fds(Allocator allocator, int pid) => @pool() {
@@ -635,6 +752,10 @@ fn int[]? fds(Allocator allocator, int pid) => @pool() {
 }
 
 <*
+ List mapped address ranges and permissions.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `MemoryMap records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn MemoryMap[]? maps(Allocator allocator, int pid) => @pool() {
@@ -690,7 +811,16 @@ fn MemoryMap[]? maps(Allocator allocator, int pid) => @pool() {
     return output;
 }
 
+<*
+ Release the fields owned by this MemoryMap value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void MemoryMap.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
+
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void MemoryMap[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 
 struct FlagInfo {
@@ -766,6 +896,10 @@ fn String? readlinkat_alloc(Allocator allocator, CInt dirfd, ZString path) @priv
 }
 
 <*
+ Read open file records.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `OpenFile records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn OpenFile[]? open_files(Allocator allocator, int pid) => @pool() {
@@ -849,7 +983,16 @@ fn OpenFile[]? open_files(Allocator allocator, int pid) => @pool() {
 }
 
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void OpenFile[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this OpenFile value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void OpenFile.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 fn ulong[]? socket_inodes(Allocator allocator, ProcContext ctx) @private => @pool() {
@@ -1036,6 +1179,10 @@ fn void? read_connections(
 }
 
 <*
+ List sockets associated with this PID.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Connection records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn Connection[]? connections(Allocator allocator, int pid) => @pool() {
@@ -1084,10 +1231,22 @@ fn Connection[]? connections(Allocator allocator, int pid) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Connection[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this Connection value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void Connection.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
+ Read process start time.
+ @param pid : `Process ID to inspect.`
+ @return `Process start time in Unix seconds, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn double? create_time(int pid) => @pool() {
@@ -1173,6 +1332,9 @@ fn CpuTimes? cpu_times_parse(String path) @private => @pool() {
 }
 
 <*
+ Read accumulated process CPU times.
+ @param pid : `Process ID to inspect.`
+ @return `CpuTimes, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn CpuTimes? cpu_times(int pid) => @pool() {
@@ -1181,6 +1343,10 @@ fn CpuTimes? cpu_times(int pid) => @pool() {
 }
 
 <*
+ Read CPU times for one thread ID.
+ @param pid : `Process ID to inspect.`
+ @param tid : `Thread ID within the process.`
+ @return `CpuTimes, or a fault.`
  @require pid > 0 : "pid must be positive"
  @require tid > 0 : "tid must be positive"
 *>
@@ -1191,6 +1357,9 @@ fn CpuTimes? cpu_times_threads(int pid, int tid) => @pool() {
 
 // Should I even keep this?
 <*
+ Capture the initial sample for repeated process measurements.
+ @param pid : `Process ID to inspect.`
+ @return `ProcessPoller, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn ProcessPoller? poller(int pid) {
@@ -1200,6 +1369,12 @@ fn ProcessPoller? poller(int pid) {
     };
 }
 
+<*
+ Compute utilization between two samples of the same process.
+ @param first : `Earlier CPU snapshot.`
+ @param last : `Later snapshot of the same process.`
+ @return `CPU percentage or a fault. Returns zero when total time does not advance.`
+*>
 fn double? cpu_percent_between(CpuSnapshot first, CpuSnapshot last) {
     if (last.total_time <= first.total_time) return 0.0;
 
@@ -1214,6 +1389,10 @@ fn double? cpu_percent_between(CpuSnapshot first, CpuSnapshot last) {
     return (proc_delta / total_delta) * 100.0;
 }
 
+<*
+ Measure CPU use since the previous sample and update the baseline.
+ @return `CPU usage as a percentage, or a fault.`
+*>
 fn double? ProcessPoller.cpu_percent(&self) {
     CpuSnapshot current = cpu_snapshot(self.pid)!;
     double pct          = cpu_percent_between(self.last_snapshot, current)!;
@@ -1222,17 +1401,32 @@ fn double? ProcessPoller.cpu_percent(&self) {
     return pct;
 }
 
+<*
+ Read current resident memory as a percentage of RAM.
+ @return `Resident memory as a percentage of system RAM, or a fault.`
+*>
 fn double? ProcessPoller.memory_percent(&self) {
     return memory_percent(self.pid);
 }
 
+<*
+ Read current cumulative I/O counters.
+ @return `IoCounters, or a fault.`
+*>
 fn IoCounters? ProcessPoller.io_counters(&self) {
     return io_counters(self.pid);
 }
 
+<*
+ Check whether the stored PID exists.
+ @return `True if the process is currently visible.`
+*>
 fn bool ProcessPoller.exists(&self) => exists(self.pid);
 
 <*
+ Capture a CPU baseline without sleeping.
+ @param pid : `Process ID to inspect.`
+ @return `CpuSnapshot, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn CpuSnapshot? cpu_snapshot(int pid) {
@@ -1242,6 +1436,10 @@ fn CpuSnapshot? cpu_snapshot(int pid) {
 }
 
 <*
+ Compare a saved baseline with a fresh sample.
+ @param first : `Earlier CPU snapshot.`
+ @param pid : `Process ID to inspect.`
+ @return `CPU percentage since the supplied snapshot, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn double? cpu_percent_from(CpuSnapshot first, int pid) {
@@ -1264,6 +1462,10 @@ fn double? cpu_percent_from(CpuSnapshot first, int pid) {
 }
 
 <*
+ Block for the interval in seconds and measure CPU use.
+ @param pid : `Process ID to inspect.`
+ @param interval : `Time to wait between samples, in seconds.`
+ @return `CPU usage as a percentage, or a fault.`
  @require pid > 0 : "pid must be positive"
  @require interval >= 0.0 : "interval must be non-negative"
 *>
@@ -1290,6 +1492,9 @@ fn ulong? parse_proc_ulong(String path, String key) @private => @pool() {
 }
 
 <*
+ Divide resident memory by total system RAM and multiply by 100.
+ @param pid : `Process ID to inspect.`
+ @return `Resident memory as a percentage of system RAM, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn double? memory_percent(int pid) => @pool() {
@@ -1301,6 +1506,9 @@ fn double? memory_percent(int pid) => @pool() {
 }
 
 <*
+ Read cumulative process I/O counts and bytes.
+ @param pid : `Process ID to inspect.`
+ @return `IoCounters, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn IoCounters? io_counters(int pid) => @pool() {
@@ -1330,6 +1538,9 @@ fn IoCounters? io_counters(int pid) => @pool() {
     return ioc;
 }
 
+<*
+ Linux signal accepted by send_signal.
+*>
 constdef Signal : int {
     TERM = 15,
     KILL = 9,
@@ -1339,6 +1550,10 @@ constdef Signal : int {
 }
 
 <*
+ Deliver a Signal to the PID.
+ @param pid : `Target process ID.`
+ @param signal : `Signal to deliver.`
+ @return `Success or a fault if the request fails.`
  @require pid > 1 : "cannot signal init process"
  @require pid > 0 : "pid must be positive"
 *>
@@ -1351,10 +1566,39 @@ fn void? send_signal(int pid, Signal signal) {
     }
 }
 
+<*
+ Send STOP.
+ @param pid : `Target process ID.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? suspend(int pid) => send_signal(pid, Signal.STOP);
+
+<*
+ Send CONT.
+ @param pid : `Target process ID.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? resume(int pid) => send_signal(pid, Signal.CONT);
+
+<*
+ Send KILL.
+ @param pid : `Target process ID.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? kill(int pid) => send_signal(pid, Signal.KILL);
+
+<*
+ Send TERM.
+ @param pid : `Target process ID.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? terminate(int pid) => send_signal(pid, Signal.TERM);
+
+<*
+ Send INT.
+ @param pid : `Target process ID.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? interrupt(int pid) => send_signal(pid, Signal.INT);
 
 struct PidEntry {
@@ -1363,6 +1607,11 @@ struct PidEntry {
 }
 
 <*
+ List direct children. Set recursive to true for descendants.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @param recursive : `Include all descendants when true. Defaults to direct children only.`
+ @return `Matching child process IDs in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn int[]? children(Allocator allocator, int pid, bool recursive = false) => @pool() {
@@ -1437,6 +1686,9 @@ fn int[]? children(Allocator allocator, int pid, bool recursive = false) => @poo
 }
 
 <*
+ Look up the parent PID.
+ @param pid : `Process ID to inspect.`
+ @return `Parent process ID, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn int? parent(int pid) => @pool() {
@@ -1452,6 +1704,9 @@ fn int? parent(int pid) => @pool() {
 }
 
 <*
+ Read the nice value.
+ @param pid : `Process ID to inspect.`
+ @return `Current nice, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn int? nice_get(int pid) {
@@ -1469,6 +1724,10 @@ fn int? nice_get(int pid) {
 }
 
 <*
+ Change the nice value.
+ @param pid : `Target process ID.`
+ @param value : `Requested nice value from -20 to 19.`
+ @return `Success or a fault if the request fails.`
  @require pid > 0 : "pid must be positive"
  @require value >= -20 && value <= 19 : "nice value must be in range -20..19"
 *>
@@ -1490,6 +1749,10 @@ extern fn CInt sched_setaffinity(CInt pid, usz cpusetsize, CpuSet* mask) @privat
 extern fn CInt sched_getaffinity(CInt pid, usz cpusetsize, CpuSet* mask) @private;
 
 <*
+ List allowed CPU indices.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Allowed CPU indices in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn int[]? cpu_affinity_get(Allocator allocator, int pid) {
@@ -1515,6 +1778,10 @@ fn int[]? cpu_affinity_get(Allocator allocator, int pid) {
 }
 
 <*
+ Replace the allowed CPU set.
+ @param pid : `Target process ID.`
+ @param cpus : `Allowed logical CPU indices in the range 0 through 1023.`
+ @return `Success or a fault if the request fails.`
  @require pid > 0 : "pid must be positive"
  @require cpus.len > 0 : "cpu affinity must have at least one cpu"
 *>
@@ -1539,6 +1806,10 @@ fn void? cpu_affinity_set(int pid, int[] cpus) {
 }
 
 <*
+ Read soft and hard resource limits.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `RLimitEntry records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn RLimitEntry[]? rlimits_get(Allocator allocator, int pid) => @pool() {
@@ -1586,10 +1857,23 @@ fn RLimitEntry[]? rlimits_get(Allocator allocator, int pid) => @pool() {
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void RLimitEntry[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this RLimitEntry value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void RLimitEntry.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
+ Enumerate threads.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `ThreadInfo records owned by the caller, or a fault. Release with free(allocator).`
  @require pid > 0 : "pid must be positive"
 *>
 fn ThreadInfo[]? threads(Allocator allocator, int pid) => @pool() {
@@ -1636,9 +1920,23 @@ fn ThreadInfo[]? threads(Allocator allocator, int pid) => @pool() {
     return ti.to_array(allocator);
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void ThreadInfo[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this ThreadInfo value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void ThreadInfo.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Collect visible process summaries.
+ @param allocator : `Allocator for the returned data.`
+ @return `Process records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn Process[]? all_processes(Allocator allocator) => @pool() {
     int[] pids = list_pids(tmem)!;
     List{Process} result;
@@ -1660,6 +1958,10 @@ fn Process[]? all_processes(Allocator allocator) => @pool() {
 }
 
 <*
+ Match process names exactly.
+ @param allocator : `Allocator for the returned data.`
+ @param name : `Exact process name to match.`
+ @return `Process records owned by the caller, or a fault. Release with free(allocator).`
  @require name.len > 0 : "name must not be empty"
 *>
 fn Process[]? find_by_name(Allocator allocator, String name) => @pool() {
@@ -1699,6 +2001,10 @@ struct Passwd {
 extern fn Passwd* getpwuid(uint uid);
 
 <*
+ Resolve the owner name.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Owner name in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String? username(Allocator allocator, int pid) => @pool() {
@@ -1715,6 +2021,9 @@ fn String? username(Allocator allocator, int pid) => @pool() {
     return ((ZString)pw.pw_name).copy(allocator);
 }
 
+<*
+ Time interval expressed in seconds and nanoseconds.
+*>
 struct Timespec {
     long tv_sec;
     long tv_nsec;
@@ -1788,6 +2097,10 @@ fn String? terminal_helper(Allocator allocator, ProcContext ctx) @private => @po
 }
 
 <*
+ Look up the controlling terminal.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Terminal path in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn String? terminal(Allocator allocator, int pid) => @pool() {
@@ -1797,6 +2110,9 @@ fn String? terminal(Allocator allocator, int pid) => @pool() {
     return terminal_helper(allocator, ctx);
 }
 
+<*
+ Detailed process memory sizes in bytes.
+*>
 struct MemoryFullInfo {
     ulong rss; // Resident memory in bytes
     ulong vms; // Virtual memory size in bytes
@@ -1896,6 +2212,9 @@ fn void? parse_smaps_memory(MemoryFullInfo* mfi, String content) @private => @po
 }
 
 <*
+ Read detailed memory accounting.
+ @param pid : `Process ID to inspect.`
+ @return `MemoryFullInfo, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn MemoryFullInfo? memory_full_info(int pid) => @pool() {
@@ -1921,12 +2240,18 @@ fn MemoryFullInfo? memory_full_info(int pid) => @pool() {
     return mfi;
 }
 
+<*
+ Cumulative minor and major page fault counts.
+*>
 struct PageFault {
     ulong minor;
     ulong major;
 }
 
 <*
+ Read page fault counts.
+ @param pid : `Process ID to inspect.`
+ @return `PageFault, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn PageFault? page_fault(int pid) => @pool() {
@@ -1948,12 +2273,18 @@ fn PageFault? page_fault(int pid) => @pool() {
     return pf;
 }
 
+<*
+ Voluntary and involuntary context switch counts.
+*>
 struct CtxSwitches {
     ulong voluntary;
     ulong involuntary;
 }
 
 <*
+ Read context switch counts.
+ @param pid : `Process ID to inspect.`
+ @return `CtxSwitches, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn CtxSwitches? ctx_switches(int pid) => @pool() {
@@ -1995,6 +2326,9 @@ fn CtxSwitches? ctx_switches(int pid) => @pool() {
     return switches;
 }
 
+<*
+ Controllers, path and name of a process cgroup.
+*>
 struct ProcessCgroup {
     String controllers;
     String path;
@@ -2003,6 +2337,10 @@ struct ProcessCgroup {
 
 // TODO: Recheck this
 <*
+ Read the first valid cgroup entry. Release its allocated strings with the same allocator.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Cgroup entry with caller-owned strings, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn ProcessCgroup? cgroup(Allocator allocator, int pid) => @pool() {
@@ -2042,11 +2380,17 @@ fn ProcessCgroup? cgroup(Allocator allocator, int pid) => @pool() {
     return linsys::NOT_FOUND~;
 }
 
+<*
+ Namespace type and inode number identifying a namespace instance.
+*>
 struct Namespace {
     NamespaceType type;
     ulong inode;
 }
 
+<*
+ Linux namespace to query for a process.
+*>
 enum NamespaceType {
     PID,
     MOUNT,
@@ -2086,6 +2430,13 @@ fn Namespace? namespace_helper(ProcContext ctx, NamespaceType type) @private => 
     return { .type = type, .inode = inode };
 }
 
+<*
+ Look up one NamespaceType.
+ @param allocator : `Unused by this query.`
+ @param pid : `Process ID to inspect.`
+ @param type : `Namespace to inspect.`
+ @return `Namespace, or a fault.`
+*>
 fn Namespace? namespace(Allocator allocator, int pid, NamespaceType type) => @pool() {
     ProcContext ctx = open_proc_context(pid)!;
     defer close_proc_context(ctx);
@@ -2093,6 +2444,12 @@ fn Namespace? namespace(Allocator allocator, int pid, NamespaceType type) => @po
     return namespace_helper(ctx, type);
 }
 
+<*
+ Enumerate process namespaces.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Process ID to inspect.`
+ @return `Namespace records in caller-allocated storage, or a fault.`
+*>
 fn Namespace[]? namespaces(Allocator allocator, int pid) => @pool() {
     ProcContext ctx = open_proc_context(pid)!;
     defer close_proc_context(ctx);
@@ -2122,11 +2479,17 @@ fn Namespace[]? namespaces(Allocator allocator, int pid) => @pool() {
     return result.to_array(allocator);
 }
 
+<*
+ Current scheduling policy and priority of a process.
+*>
 struct SchedulingInfo {
     SchedulingPolicy policy;
     int priority;
 }
 
+<*
+ Linux scheduling policy used to interpret priority values.
+*>
 constdef SchedulingPolicy : CInt {
     OTHER    = 0,
     FIFO     = 1,
@@ -2149,6 +2512,11 @@ extern fn int sched_get_priority_max(int policy);
 extern fn int sched_get_priority_min(int policy);
 extern fn int sched_rr_get_interval(int pid, Timespec* interval);
 
+<*
+ Read scheduling policy and priority.
+ @param pid : `Process ID to inspect.`
+ @return `SchedulingInfo, or a fault.`
+*>
 fn SchedulingInfo? scheduling(int pid) => @pool() {
     int policy = sched_getscheduler(pid);
     if (policy < 0) return linsys::errno_to_fault()~;
@@ -2163,6 +2531,13 @@ fn SchedulingInfo? scheduling(int pid) => @pool() {
     return result;
 }
 
+<*
+ Change scheduling policy and priority.
+ @param pid : `Target process ID.`
+ @param policy : `Linux scheduling policy.`
+ @param priority : `Priority valid for the scheduling policy.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? set_scheduling(int pid, SchedulingPolicy policy, int priority) => @pool() {
     PriorityRange range = priority_range(policy)!;
 
@@ -2176,11 +2551,19 @@ fn void? set_scheduling(int pid, SchedulingPolicy policy, int priority) => @pool
     }
 }
 
+<*
+ Minimum and maximum priority supported by a scheduling policy.
+*>
 struct PriorityRange {
     int min;
     int max;
 }
 
+<*
+ Look up the priority bounds for a policy.
+ @param policy : `Linux scheduling policy.`
+ @return `PriorityRange, or a fault.`
+*>
 fn PriorityRange? priority_range(SchedulingPolicy policy) => @pool() {
     int min = sched_get_priority_min((int)policy);
     if (min < 0) return linsys::errno_to_fault()~;
@@ -2195,6 +2578,12 @@ fn PriorityRange? priority_range(SchedulingPolicy policy) => @pool() {
     return result;
 }
 
+<*
+ Change scheduling priority.
+ @param pid : `Target process ID.`
+ @param priority : `Priority valid for the scheduling policy.`
+ @return `Success or a fault if the request fails.`
+*>
 fn void? set_priority(int pid, int priority) => @pool() {
     SchedParam param;
     param.sched_priority = priority;
@@ -2202,6 +2591,11 @@ fn void? set_priority(int pid, int priority) => @pool() {
     if (sched_setparam(pid, &param) != 0) return linsys::errno_to_fault()~;
 }
 
+<*
+ Read the round-robin time slice.
+ @param pid : `Process ID to inspect.`
+ @return `Timespec, or a fault.`
+*>
 fn Timespec? rr_interval(int pid) => @pool() {
     Timespec interval;
 
@@ -2210,12 +2604,20 @@ fn Timespec? rr_interval(int pid) => @pool() {
     return interval;
 }
 
+<*
+ CPU runtime and run queue wait time in nanoseconds, plus the number of time slices.
+*>
 struct SchedStat {
     ulong run_time_ns;
     ulong runqueue_wait_ns;
     ulong timeslices;
 }
 
+<*
+ Read scheduler accounting data.
+ @param pid : `Process ID to inspect.`
+ @return `SchedStat, or a fault.`
+*>
 fn SchedStat? sched_stat(int pid) => @pool() {
     ProcContext ctx = open_proc_context(pid)!;
     defer close_proc_context(ctx);

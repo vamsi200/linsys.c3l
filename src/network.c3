@@ -12,6 +12,9 @@ const uint IFF_LOOPBACK = 0x8;
 extern fn CInt getifaddrs(IfAddrs** ifap) @private;
 extern fn void freeifaddrs(IfAddrs* ifa) @private;
 
+<*
+ Cumulative traffic and error counters for one network interface.
+*>
 struct NetIoCounters {
     String name;
     ulong bytes_sent;
@@ -24,6 +27,9 @@ struct NetIoCounters {
     ulong dropout;
 }
 
+<*
+ Interface link state, flags, MTU, speed and hardware address.
+*>
 struct NetIfStats {
     String name;
     bool is_up;
@@ -60,6 +66,9 @@ struct SockAddrIn6 {
     uint sin6_scope_id;
 }
 
+<*
+ Address assigned to a network interface.
+*>
 struct NetIfAddr {
     String name;
     String address;
@@ -68,12 +77,18 @@ struct NetIfAddr {
     bool is_loopback;
 }
 
+<*
+ Reusable interface counter reader. Close it after the final sample.
+*>
 struct NetIoPoller {
     File file;
     List{NetIoCounters} list;
     Allocator allocator;
 }
 
+<*
+ Reusable socket reader for a set of protocols. Close it after the final sample.
+*>
 struct NetConnPoller {
     File[4] files;
     Protocol[4] protos;
@@ -160,6 +175,12 @@ fn String protocol_file(Protocol proto) @private {
     }
 }
 
+<*
+ List system sockets. ALL_PROTOCOLS includes TCP, UDP, TCP6 and UDP6.
+ @param allocator : `Allocator for the returned data.`
+ @param protos : `Socket protocols to include. Defaults to TCP and UDP over IPv4 and IPv6.`
+ @return `Connection records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn Connection[]? connections(Allocator allocator, Protocol[] protos = ALL_PROTOCOLS) {
     List{Connection} out;
     out.init(allocator);
@@ -186,6 +207,11 @@ fn Connection[]? connections(Allocator allocator, Protocol[] protos = ALL_PROTOC
     return result;
 }
 
+<*
+ Open an interface counter reader. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @return `Open NetIoPoller ready for polling.`
+*>
 fn NetIoPoller? io_poller(Allocator allocator) {
     File file = file::open("/proc/net/dev", "r")!;
 
@@ -199,6 +225,11 @@ fn NetIoPoller? io_poller(Allocator allocator) {
     };
 }
 
+<*
+ Pass NetIoCounters[] to the callback. Treat callback data as borrowed for the duration of the
+ call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? NetIoPoller.@poll(&self; @body(stats)) => @pool() {
     List{NetIoCounters} next;
     next.init(self.allocator);
@@ -230,6 +261,9 @@ macro void? NetIoPoller.@poll(&self; @body(stats)) => @pool() {
     @body(self.list.array_view());
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void NetIoPoller.close(&self) {
     (void)self.file.close();
 
@@ -240,6 +274,12 @@ fn void NetIoPoller.close(&self) {
     self.list.free();
 }
 
+<*
+ Open a socket reader for the selected protocols. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @param protos : `Socket protocols to include. Defaults to TCP and UDP over IPv4 and IPv6.`
+ @return `Open NetConnPoller ready for polling.`
+*>
 fn NetConnPoller? poller(Allocator allocator, Protocol[] protos = ALL_PROTOCOLS) {
     if (protos.len > 4) return linsys::INVALID_LENGTH~;
 
@@ -268,6 +308,11 @@ fn NetConnPoller? poller(Allocator allocator, Protocol[] protos = ALL_PROTOCOLS)
 }
 
 
+<*
+ Pass Connection[] to the callback. Treat callback data as borrowed for the duration of the
+ call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? NetConnPoller.@poll(&self; @body(conns)) => @pool() {
     List{Connection} next;
     next.init(self.allocator);
@@ -301,6 +346,9 @@ macro void? NetConnPoller.@poll(&self; @body(conns)) => @pool() {
     @body(self.list.array_view());
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void NetConnPoller.close(&self) {
     for (usz i = 0; i < self.count; i++) {
         (void)self.files[i].close();
@@ -313,6 +361,11 @@ fn void NetConnPoller.close(&self) {
     self.list.free();
 }
 
+<*
+ Read cumulative counters by interface.
+ @param allocator : `Allocator for the returned data.`
+ @return `NetIoCounters records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn NetIoCounters[]? io_counters(Allocator allocator) => @pool() {
     File file = file::open("/proc/net/dev", "r")!;
     defer (void)file.close();
@@ -339,7 +392,16 @@ fn NetIoCounters[]? io_counters(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIoCounters[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this NetIoCounters value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIoCounters.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 fn void? read_system_connections(
@@ -451,6 +513,11 @@ fn String sockaddr_to_string(Allocator allocator, void* sa) @private {
     return ((ZString)&buffer[0]).str_view().copy(allocator);
 }
 
+<*
+ List interface addresses.
+ @param allocator : `Allocator for the returned data.`
+ @return `NetIfAddr records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn NetIfAddr[]? interface_addrs(Allocator allocator) {
     IfAddrs* head = null;
     if (getifaddrs(&head) != 0) return linsys::IO_ERROR~;
@@ -494,10 +561,22 @@ fn NetIfAddr[]? interface_addrs(Allocator allocator) {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIfAddr[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this NetIfAddr value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIfAddr.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 
+<*
+ Duplex mode reported for a network link.
+*>
 constdef NetDuplex : int {
     UNKNOWN = 0,
     HALF    = 1,
@@ -505,6 +584,11 @@ constdef NetDuplex : int {
 }
 
 
+<*
+ Read interface flags, link state and hardware attributes.
+ @param allocator : `Allocator for the returned data.`
+ @return `NetIfStats records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn NetIfStats[]? interface_stats(Allocator allocator) => @pool() {
     Path path        = path::new(tmem, "/sys/class/net")!;
     PathList entries = io::path::ls(tmem, path)!;
@@ -616,10 +700,22 @@ fn NetIfStats[]? interface_stats(Allocator allocator) => @pool() {
     return result;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIfStats[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this NetIfStats value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void NetIfStats.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 
+<*
+ Per-second traffic, packet and error rates over one sampling interval.
+*>
 struct NetIoRates {
     double bytes_sent_per_sec;
     double bytes_recv_per_sec;
@@ -629,6 +725,13 @@ struct NetIoRates {
     double drops_per_sec;
 }
 
+<*
+ Compute byte, packet and error rates per second. A nonpositive interval produces zero rates.
+ @param previous : `Earlier counter reading.`
+ @param current : `Later reading from the same source.`
+ @param elapsed_seconds : `Time between readings in seconds.`
+ @return `Traffic and error rates for the interval.`
+*>
 fn NetIoRates io_rates(NetIoCounters previous, NetIoCounters current, double elapsed_seconds) {
     NetIoRates rates = { };
 
@@ -677,6 +780,10 @@ fn NetIoRates io_rates(NetIoCounters previous, NetIoCounters current, double ela
 
 
 <*
+ Read counters for one interface. A missing name yields NOT_FOUND.
+ @param allocator : `Allocator for the returned data.`
+ @param iface : `Interface name, such as eth0.`
+ @return `NetIoCounters owned by the caller, or a fault. Release with free(allocator).`
  @require iface.len > 0 : "interface name must not be empty"
 *>
 fn NetIoCounters? io_counters_pernic(Allocator allocator, String iface) => @pool() {
@@ -699,6 +806,9 @@ fn NetIoCounters? io_counters_pernic(Allocator allocator, String iface) => @pool
     return linsys::NOT_FOUND~;
 }
 
+<*
+ System socket allocation and usage counters.
+*>
 struct SockStat {
     ulong sockets_used;
     ulong tcp_inuse;
@@ -709,6 +819,10 @@ struct SockStat {
     ulong memory_pages;
 }
 
+<*
+ Read system socket usage statistics.
+ @return `SockStat, or a fault.`
+*>
 fn SockStat? sockstat() => @pool() {
     File file = file::open("/proc/net/sockstat", "r")!;
     defer (void)file.close();

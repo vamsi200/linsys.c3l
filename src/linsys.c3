@@ -41,11 +41,17 @@ macro void free_fields(self, Allocator allocator) @private {
     $endforeach
 }
 
+<*
+ Name of a field that could not be populated and the fault raised while reading it.
+*>
 struct FieldError {
     String field;
     fault f;
 }
 
+<*
+ Field failures collected on the current thread since initialization.
+*>
 alias ErrorList = List{FieldError};
 tlocal ErrorContext error_ctx_storage;
 
@@ -56,29 +62,53 @@ struct ErrorContext {
 
 tlocal ErrorContext* error_ctx = null;
 
+<*
+ Start collecting field failures on this thread. Call free_errors() before starting another
+ collection.
+ @param allocator : `Allocator for the thread-local error list.`
+*>
 fn void init_errors(Allocator allocator) {
     error_ctx = &error_ctx_storage;
     error_ctx.allocator = allocator;
     error_ctx.errors.init(allocator);
 }
 
-fn void push_error(String field, fault f) {
+<*
+ Record a field and fault if collection is enabled.
+ @param field : `Field name to include in the error list.`
+ @param f : `Fault raised while reading the field.`
+*>
+fn void push_error(String field, fault f) @private {
     if (error_ctx == null) return;
     error_ctx.errors.push({ field, f });
 }
 
+<*
+ Borrow the current ErrorList pointer. Returns null when disabled.
+ @return `Borrowed error list, or null when collection is disabled.`
+*>
 fn ErrorList* list_errors() {
     if (error_ctx == null) return null;
     return &error_ctx.errors;
 }
 
+<*
+ Release the list and disable collection.
+*>
 fn void free_errors() {
     if (error_ctx == null) return;
     error_ctx.errors.free();
     error_ctx = null;
 }
 
-macro void @try_field(#v, #expr, String field, #fallback) {
+<*
+ Assign the expression result or record its fault and assign the fallback.
+ @param #v : `Destination for the result.`
+ @param #expr : `Fallible expression to evaluate once.`
+ @param field : `Field name to include in the error list.`
+ @param #fallback : `Value to assign on failure.`
+*>
+macro void @try_field(#v, #expr, String field, #fallback) @private {
     var res = #expr;
     if (catch err = res) {
         linsys::push_error(field, err);
@@ -88,7 +118,15 @@ macro void @try_field(#v, #expr, String field, #fallback) {
     }
 }
 
-macro void @try_field_append(#v, #expr, String field, #fallback) {
+<*
+ Add a successful value. Failure or overflow records an error and leaves the accumulator
+ unchanged.
+ @param #v : `Unsigned accumulator to update.`
+ @param #expr : `Fallible expression to evaluate once.`
+ @param field : `Field name to include in the error list.`
+ @param #fallback : `Unused. The accumulator is preserved on failure.`
+*>
+macro void @try_field_append(#v, #expr, String field, #fallback) @private {
     var res = #expr;
     if (catch err = res) {
         linsys::push_error(field, err);

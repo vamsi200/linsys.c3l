@@ -7,6 +7,9 @@ import std::collections::map;
 import std::thread;
 import std::math;
 
+<*
+ Mounted filesystem, its source, mount point and options.
+*>
 struct DiskPartition {
     String device;
     String mountpoint;
@@ -15,6 +18,9 @@ struct DiskPartition {
     ulong maxfile;
 }
 
+<*
+ Filesystem space in bytes. Percent uses the sum of used and available bytes as its denominator.
+*>
 struct DiskUsage {
     ulong total;
     ulong used;
@@ -22,10 +28,27 @@ struct DiskUsage {
     double percent;
 }
 
+<*
+ Format total capacity with binary units and two decimal places.
+ @return `Formatted size backed by temporary storage.`
+*>
 fn String DiskUsage.total_human(self) => human_bytes(tmem, self.total);
+
+<*
+ Format used space with binary units and two decimal places.
+ @return `Formatted size backed by temporary storage.`
+*>
 fn String DiskUsage.used_human(self) => human_bytes(tmem, self.used);
+
+<*
+ Format free space with binary units and two decimal places.
+ @return `Formatted size backed by temporary storage.`
+*>
 fn String DiskUsage.free_human(self) => human_bytes(tmem, self.free);
 
+<*
+ Formatted disk capacity, usage and free space with an unformatted percentage.
+*>
 struct HumanDiskUsage {
     String total;
     String used;
@@ -47,8 +70,15 @@ fn String human_bytes(Allocator allocator, ulong bytes) @private {
     return string::format(allocator, "%.2f %s", value, UNITS[unit]);
 }
 
+<*
+ Release the fields owned by this HumanDiskUsage value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void HumanDiskUsage.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Cumulative block device operations, bytes transferred and time spent in milliseconds.
+*>
 struct DiskIoCounters {
     String name;
     ulong read_count;
@@ -152,6 +182,12 @@ fn bool is_pseudo_filesystem(String fs) @private {
     }
 }
 
+<*
+ List mounts. Pass false to filter pseudo filesystems.
+ @param allocator : `Allocator for the returned data.`
+ @param all : `Include pseudo filesystems when true (the default).`
+ @return `DiskPartition records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn DiskPartition[]? partitions(Allocator allocator, bool all = true) => @pool() {
     File file = file::open("/proc/mounts", "r")!;
     defer (void)file.close();
@@ -207,10 +243,23 @@ fn DiskPartition[]? partitions(Allocator allocator, bool all = true) => @pool() 
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void DiskPartition[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this DiskPartition value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void DiskPartition.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
+ Read filesystem capacity in bytes and percent used for a path. Free space excludes blocks
+ reserved for privileged users.
+ @param path : `Path on the filesystem to inspect.`
+ @return `DiskUsage, or a fault.`
  @require path.len > 0 : "path must not be empty"
 *>
 fn DiskUsage? usage(String path) => @pool() {
@@ -346,6 +395,12 @@ fn bool is_physical_disk(String name) @private => @pool() {
     }
 }
 
+<*
+ Read cumulative device counters. Set physical_only to filter devices.
+ @param allocator : `Allocator for the returned data.`
+ @param physical_only : `Filter out nonphysical devices when true.`
+ @return `DiskIoCounters records owned by the caller, or a fault. Release with free(allocator).`
+*>
 fn DiskIoCounters[]? io_counters(Allocator allocator, bool physical_only = false) => @pool() {
     File file = file::open("/proc/diskstats", "r")!;
     defer (void)file.close();
@@ -387,10 +442,23 @@ fn DiskIoCounters[]? io_counters(Allocator allocator, bool physical_only = false
     return output;
 }
 
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void DiskIoCounters[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
+
+<*
+ Release the fields owned by this DiskIoCounters value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void DiskIoCounters.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
+ Read counters for one block device. A missing device yields NOT_FOUND.
+ @param allocator : `Allocator for the returned data.`
+ @param device : `Block device name as shown in /proc/diskstats, such as sda.`
+ @return `DiskIoCounters owned by the caller, or a fault. Release with free(allocator).`
  @require device.len > 0 : "device name must not be empty"
 *>
 fn DiskIoCounters? io_counters_perdisk(
@@ -414,6 +482,9 @@ fn DiskIoCounters? io_counters_perdisk(
     return linsys::NOT_FOUND~;
 }
 
+<*
+ Reusable disk counter reader. Close it after the final sample.
+*>
 struct DiskIoPoller {
     File file;
     List{DiskIoCounters} list;
@@ -421,6 +492,11 @@ struct DiskIoPoller {
     Allocator allocator;
 }
 
+<*
+ Open a reusable disk counter reader. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @return `Open DiskIoPoller ready for polling.`
+*>
 fn DiskIoPoller? poller(Allocator allocator) {
     File file = file::open("/proc/diskstats", "r")!;
 
@@ -434,6 +510,9 @@ fn DiskIoPoller? poller(Allocator allocator) {
     };
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void DiskIoPoller.close(&self) {
     (void)self.file.close();
 
@@ -450,6 +529,11 @@ fn void DiskIoPoller.close(&self) {
     }
 }
 
+<*
+ Pass a DiskIoCounters[] slice to the callback. Treat callback data as borrowed for the duration
+ of the call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? DiskIoPoller.@poll(&self; @body(dio)) => @pool() {
     List{DiskIoCounters} next;
     next.init(self.allocator);
@@ -492,6 +576,10 @@ macro void? DiskIoPoller.@poll(&self; @body(dio)) => @pool() {
 }
 
 <*
+ Pass one DiskIoCounters record for the named device. Treat callback data as borrowed for the
+ duration of the call.
+ @param device : `Block device name as shown in /proc/diskstats, such as sda.`
+ @return `Success or a fault if sampling fails.`
  @require device.len > 0 : "device name must not be empty"
 *>
 macro void? DiskIoPoller.@poll_perdisk(&self, String device; @body(dio)) => @pool() {
@@ -528,6 +616,9 @@ macro void? DiskIoPoller.@poll_perdisk(&self, String device; @body(dio)) => @poo
     return linsys::NOT_FOUND~;
 }
 
+<*
+ Per-second throughput, operations per second, busy percentage and mean latency in milliseconds.
+*>
 struct DiskIoRates {
     double read_bytes_per_sec;
     double write_bytes_per_sec;
@@ -538,6 +629,14 @@ struct DiskIoRates {
     double avg_write_latency_ms;
 }
 
+<*
+ Compute bytes per second, operations per second and utilization. A nonpositive interval
+ produces zero rates.
+ @param previous : `Earlier counter reading.`
+ @param current : `Later reading from the same source.`
+ @param elapsed_seconds : `Time between readings in seconds.`
+ @return `Throughput, latency and utilization for the interval.`
+*>
 fn DiskIoRates io_rates(DiskIoCounters previous, DiskIoCounters current, double elapsed_seconds) {
     DiskIoRates rates = { };
 
@@ -627,6 +726,14 @@ fn DiskIoRates io_rates(DiskIoCounters previous, DiskIoCounters current, double 
     return rates;
 }
 
+<*
+ Compute busy percentage. Invalid intervals return INVALID_ARGUMENT and decreasing busy time
+ returns PARSE_ERROR.
+ @param previous : `Earlier counter reading.`
+ @param current : `Later reading from the same source.`
+ @param elapsed_seconds : `Time between readings in seconds.`
+ @return `Percentage of the interval spent busy, or a fault.`
+*>
 fn double? io_utilization(DiskIoCounters previous, DiskIoCounters current, double elapsed_seconds) {
     if (elapsed_seconds <= 0.0) return linsys::INVALID_ARGUMENT~;
     if (current.busy_time < previous.busy_time) return linsys::PARSE_ERROR~;
@@ -637,11 +744,20 @@ fn double? io_utilization(DiskIoCounters previous, DiskIoCounters current, doubl
     return math::min(percent, 100.0);
 }
 
+<*
+ Mean milliseconds per completed read and write during a sample interval.
+*>
 struct DiskIoLatency {
     double read_ms;
     double write_ms;
 }
 
+<*
+ Compute mean read and write latency in milliseconds.
+ @param previous : `Earlier counter reading.`
+ @param current : `Later reading from the same source.`
+ @return `Mean read and write times in milliseconds.`
+*>
 fn DiskIoLatency io_latency(DiskIoCounters previous, DiskIoCounters current) {
     DiskIoLatency result = { };
 
@@ -684,6 +800,9 @@ fn DiskIoLatency io_latency(DiskIoCounters previous, DiskIoCounters current) {
     return result;
 }
 
+<*
+ Block device identity, geometry and capacity reported by sysfs.
+*>
 struct DiskDeviceInfo {
     String name;
     String model;
@@ -704,6 +823,10 @@ fn String? read_disk_attribute(Allocator allocator, String path) @private => @po
 }
 
 <*
+ Read available block device metadata. Missing attributes can stay empty.
+ @param allocator : `Allocator for the returned data.`
+ @param device : `Block device name as shown in /proc/diskstats, such as sda.`
+ @return `DiskDeviceInfo owned by the caller. Release with free(allocator).`
  @require device.len > 0 : "device name must not be empty"
 *>
 fn DiskDeviceInfo device_info(Allocator allocator, String device) => @pool() {
@@ -777,8 +900,15 @@ fn DiskDeviceInfo device_info(Allocator allocator, String device) => @pool() {
     return info;
 }
 
+<*
+ Release the fields owned by this DiskDeviceInfo value.
+ @param allocator : `Allocator used to create the value.`
+*>
 fn void DiskDeviceInfo.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
+<*
+ Filesystem inode counts and percentage in use.
+*>
 struct DiskInodeUsage {
     ulong total;
     ulong used;
@@ -787,6 +917,9 @@ struct DiskInodeUsage {
 }
 
 <*
+ Read filesystem inode counts and utilization.
+ @param path : `Path on the filesystem to inspect.`
+ @return `DiskInodeUsage, or a fault.`
  @require path.len > 0 : "path must not be empty"
 *>
 fn DiskInodeUsage? inode_usage(String path) => @pool() {
@@ -816,6 +949,10 @@ fn DiskInodeUsage? inode_usage(String path) => @pool() {
 }
 
 <*
+ Return the device for the longest matching mount point.
+ @param allocator : `Allocator for the returned data.`
+ @param target_path : `Absolute path to resolve against the mount table.`
+ @return `Mount source in caller-allocated storage, or a fault.`
  @require target_path.len > 0 : "path must not be empty"
 *>
 fn String? device_for_path(Allocator allocator, String target_path) => @pool() {

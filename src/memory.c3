@@ -2,6 +2,9 @@ module linsys::memory;
 import linsys @public;
 import std::io;
 
+<*
+ System memory sizes in bytes, utilization percentage and huge page counts.
+*>
 struct VirtualMemory {
     ulong total;
     ulong available;
@@ -45,6 +48,9 @@ struct VirtualMemory {
     ulong hugepage_size;
 }
 
+<*
+ Swap capacity and usage in bytes, utilization percentage and virtual memory activity.
+*>
 struct SwapMemory {
     ulong total;
     ulong used;
@@ -59,11 +65,17 @@ struct SwapMemory {
     ulong pgmajfault;
 }
 
+<*
+ RAM and swap readings collected during a single poll.
+*>
 struct MemoryStats {
     VirtualMemory virtual;
     SwapMemory swap;
 }
 
+<*
+ Reusable RAM and swap reader. Close it after the final sample.
+*>
 struct MemoryPoller {
     File meminfo;
     File vmstat;
@@ -172,33 +184,33 @@ fn VirtualMemory? parse_virtual_memory(File* file) @private => @pool() {
                 vm.free = v;
                 found_free = true;
 
-            case "Active": vm.active = v;
+            case "Active":   vm.active = v;
             case "Inactive": vm.inactive = v;
-            case "Buffers": vm.buffers = v;
-            case "Cached": vm.cached = v;
+            case "Buffers":  vm.buffers = v;
+            case "Cached":   vm.cached = v;
             case "SReclaimable":
                 vm.reclaimable = v;
                 vm.sreclaimable = v;
-            case "Shmem": vm.shared = v;
-            case "Slab": vm.slab = v;
-            case "SwapCached": vm.swap_cached = v;
-            case "Dirty": vm.dirty = v;
-            case "Writeback": vm.writeback = v;
-            case "Mapped": vm.mapped = v;
-            case "PageTables": vm.page_tables = v;
+            case "Shmem":        vm.shared = v;
+            case "Slab":         vm.slab = v;
+            case "SwapCached":   vm.swap_cached = v;
+            case "Dirty":        vm.dirty = v;
+            case "Writeback":    vm.writeback = v;
+            case "Mapped":       vm.mapped = v;
+            case "PageTables":   vm.page_tables = v;
             case "Committed_AS": vm.committed = v;
-            case "CommitLimit": vm.commit_limit = v;
+            case "CommitLimit":  vm.commit_limit = v;
 
-            case "Active(anon)": vm.active_anon = v;
+            case "Active(anon)":   vm.active_anon = v;
             case "Inactive(anon)": vm.inactive_anon = v;
-            case "Active(file)": vm.active_file = v;
+            case "Active(file)":   vm.active_file = v;
             case "Inactive(file)": vm.inactive_file = v;
-            case "Unevictable": vm.unevictable = v;
-            case "Mlocked": vm.mlocked = v;
-            case "SUnreclaim": vm.sunreclaim = v;
-            case "AnonPages": vm.anon_pages = v;
-            case "KernelStack": vm.kernel_stack = v;
-            case "VmallocUsed": vm.vmalloc_used = v;
+            case "Unevictable":    vm.unevictable = v;
+            case "Mlocked":        vm.mlocked = v;
+            case "SUnreclaim":     vm.sunreclaim = v;
+            case "AnonPages":      vm.anon_pages = v;
+            case "KernelStack":    vm.kernel_stack = v;
+            case "VmallocUsed":    vm.vmalloc_used = v;
             case "HardwareCorrupted":
                 vm.hardware_corrupted = v;
 
@@ -337,6 +349,10 @@ fn SwapMemory? parse_swap_memory(File* meminfo, File* vmstat) @private => @pool(
     return sm;
 }
 
+<*
+ Read RAM statistics. Used bytes equal total minus available when available is within range.
+ @return `VirtualMemory, or a fault.`
+*>
 fn VirtualMemory? virtual_memory() => @pool() {
     File file = file::open("/proc/meminfo", "r")!;
     defer (void)file.close();
@@ -344,6 +360,10 @@ fn VirtualMemory? virtual_memory() => @pool() {
     return parse_virtual_memory(&file);
 }
 
+<*
+ Read swap capacity, usage and activity.
+ @return `SwapMemory, or a fault.`
+*>
 fn SwapMemory? swap_memory() => @pool() {
     File meminfo = file::open("/proc/meminfo", "r")!;
     defer (void)meminfo.close();
@@ -354,6 +374,11 @@ fn SwapMemory? swap_memory() => @pool() {
     return parse_swap_memory(&meminfo, &vmstat);
 }
 
+<*
+ Open a reader for repeated memory measurements. The caller must call close() when finished.
+ @param allocator : `Allocator that must remain valid until close().`
+ @return `Open MemoryPoller ready for polling.`
+*>
 fn MemoryPoller? poller(Allocator allocator) {
     File meminfo       = file::open("/proc/meminfo", "r")!;
     File? maybe_vmstat = file::open("/proc/vmstat", "r");
@@ -363,14 +388,14 @@ fn MemoryPoller? poller(Allocator allocator) {
         return err~;
     }
 
-    return {
-        .meminfo = meminfo,
-        .vmstat = maybe_vmstat,
-        .allocator = allocator,
-        .current = {}
-    };
+    return { .meminfo = meminfo, .vmstat = maybe_vmstat, .allocator = allocator, .current = { } };
 }
 
+<*
+ Pass VirtualMemory to the callback. Treat callback data as borrowed for the duration of the
+ call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? MemoryPoller.@poll_virtual(&self; @body(stats)) => @pool() {
     self.meminfo.seek(0, FROM_START)!;
 
@@ -379,6 +404,10 @@ macro void? MemoryPoller.@poll_virtual(&self; @body(stats)) => @pool() {
     @body(stats);
 }
 
+<*
+ Pass SwapMemory to the callback. Treat callback data as borrowed for the duration of the call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? MemoryPoller.@poll_swap(&self; @body(stats)) => @pool() {
     self.meminfo.seek(0, FROM_START)!;
     self.vmstat.seek(0, FROM_START)!;
@@ -388,6 +417,11 @@ macro void? MemoryPoller.@poll_swap(&self; @body(stats)) => @pool() {
     @body(stats);
 }
 
+<*
+ Pass combined MemoryStats to the callback. Treat callback data as borrowed for the duration of
+ the call.
+ @return `Success or a fault if sampling fails.`
+*>
 macro void? MemoryPoller.@poll(&self; @body(stats)) => @pool() {
     self.meminfo.seek(0, FROM_START)!;
     self.vmstat.seek(0, FROM_START)!;
@@ -405,11 +439,17 @@ macro void? MemoryPoller.@poll(&self; @body(stats)) => @pool() {
     @body(self.current);
 }
 
+<*
+ Release the resources held by this poller. Do not poll it again after closing.
+*>
 fn void MemoryPoller.close(&self) {
     (void)self.meminfo.close();
     (void)self.vmstat.close();
 }
 
+<*
+ Kernel same-page merging statistics in bytes and count of completed scans.
+*>
 struct KsmMemory {
     ulong shared_bytes;
     ulong sharing_bytes;
@@ -419,6 +459,10 @@ struct KsmMemory {
 }
 
 // Returns NOT_FOUND if the kernel was compiled without CONFIG_KSM
+<*
+ Read kernel same-page merging statistics.
+ @return `KsmMemory, or a fault.`
+*>
 fn KsmMemory? ksm_memory() {
     ulong page_size = system::get_page_size()!;
     KsmMemory ksm   = { };
@@ -516,4 +560,3 @@ fn void test_memory_poller_poll_swap() @test {
         poller.close();
     };
 }
-
