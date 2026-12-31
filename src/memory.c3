@@ -1,6 +1,7 @@
 module linsys::memory;
 import linsys @public;
 import std::io;
+import libc;
 
 <*
  System memory sizes in bytes, utilization percentage and huge page counts.
@@ -160,16 +161,21 @@ fn VirtualMemory? parse_virtual_memory(File* file) @private => @pool() {
                 continue;
         }
 
-        ulong raw = 0;
-        ulong v   = 0;
-
-        linsys::@try_field(raw, value.to_ulong(), "virtualmemory::value", 0);
-
-        if (is_count) {
-            v = raw;
-        } else {
-            linsys::@try_field(v, kb_to_bytes(raw), "virtualmemory::bytes", 0);
+        ulong? raw = value.to_ulong();
+        if (catch err = raw) {
+            linsys::push_error(key, err);
+            if (key == "MemTotal" || key == "MemAvailable" || key == "MemFree") return err~;
+            continue;
         }
+
+        ulong? bytes = is_count ? raw : kb_to_bytes(raw);
+        if (catch err = bytes) {
+            linsys::push_error(key, err);
+            if (key == "MemTotal" || key == "MemAvailable" || key == "MemFree") return err~;
+            continue;
+        }
+
+        ulong v = bytes;
 
         switch (key) {
             case "MemTotal":
@@ -226,27 +232,30 @@ fn VirtualMemory? parse_virtual_memory(File* file) @private => @pool() {
                 vm.hugepage_size = v;
         }
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
-    if (!found_total) {
+    if (!found_total || vm.total == 0 || !found_free || vm.free > vm.total) {
         return linsys::PARSE_ERROR~;
     }
 
-    // Fallback for older kernels missing MemAvailable
+    return finish_virtual_memory(vm, found_available);
+}
+
+fn VirtualMemory? finish_virtual_memory(VirtualMemory vm, bool found_available) @private {
+    // Older kernels lack MemAvailable. Use a bounded estimate in that case
     if (!found_available) {
-        vm.available = vm.free + vm.buffers + vm.cached;
+        ulong cache = linsys::checked_add(vm.cached, vm.reclaimable)!;
+        cache = cache > vm.shared ? cache - vm.shared : 0;
+
+        ulong available = linsys::checked_add(vm.free, vm.buffers)!;
+        available = linsys::checked_add(available, cache)!;
+        vm.available = available > vm.total ? vm.total : available;
     }
 
-    ulong cached_and_buffers = vm.buffers + vm.cached;
+    if (vm.total == 0 || vm.available > vm.total) return linsys::PARSE_ERROR~;
 
-    if (vm.total >= (vm.free + cached_and_buffers)) {
-        vm.used = vm.total - vm.free - cached_and_buffers;
-    } else {
-        vm.used = vm.total - vm.available;
-    }
-
-    if (vm.total > 0) {
-        vm.percent = (double)vm.used / (double)vm.total * 100.0;
-    }
+    vm.used = vm.total - vm.available;
+    vm.percent = (double)vm.used / (double)vm.total * 100.0;
 
     return vm;
 }
@@ -271,12 +280,8 @@ fn SwapMemory? parse_swap_memory(File* meminfo, File* vmstat) @private => @pool(
 
         String value = line[colon + 1..].trim().strip_suffix(" kB").trim();
 
-        ulong raw   = 0;
-        ulong bytes = 0;
-
-        linsys::@try_field(raw, value.to_ulong(), "swapmemory::value", 0);
-
-        linsys::@try_field(bytes, kb_to_bytes(raw), "swapmemory::bytes", 0);
+        ulong raw   = value.to_ulong()!;
+        ulong bytes = kb_to_bytes(raw)!;
 
         switch (key) {
             case "SwapTotal":
@@ -289,20 +294,14 @@ fn SwapMemory? parse_swap_memory(File* meminfo, File* vmstat) @private => @pool(
         }
     }
 
-    if (!found_total) {
+    if (libc::ferror(meminfo.file) != 0) return linsys::IO_ERROR~;
+
+    if (!found_total || !found_free || sm.free > sm.total) {
         return linsys::PARSE_ERROR~;
     }
 
-    // If total is 0 -- no swap configured, everything is 0.
-    if (sm.total == 0) {
-        sm.used = 0;
-        sm.percent = 0.0;
-    } else if (found_free && sm.free <= sm.total) {
-        sm.used = sm.total - sm.free;
-        sm.percent = (double)sm.used / (double)sm.total * 100.0;
-    } else {
-        linsys::push_error("swapmemory::free", linsys::PARSE_ERROR);
-    }
+    sm.used = sm.total - sm.free;
+    sm.percent = sm.total > 0 ? (double)sm.used / (double)sm.total * 100.0 : 0.0;
 
     ulong page_size = system::get_page_size()!;
 
@@ -346,11 +345,14 @@ fn SwapMemory? parse_swap_memory(File* meminfo, File* vmstat) @private => @pool(
         }
     }
 
+    if (libc::ferror(vmstat.file) != 0) return linsys::IO_ERROR~;
+
     return sm;
 }
 
 <*
- Read RAM statistics. Used bytes equal total minus available when available is within range.
+ Read RAM statistics. Used bytes equal total minus available. On older kernels without
+ MemAvailable, available memory is estimated.
  @return `VirtualMemory, or a fault.`
 *>
 fn VirtualMemory? virtual_memory() => @pool() {
@@ -361,7 +363,7 @@ fn VirtualMemory? virtual_memory() => @pool() {
 }
 
 <*
- Read swap capacity, usage and activity.
+ Read swap capacity, usage and activity. No configured swap is a valid zero-capacity result.
  @return `SwapMemory, or a fault.`
 *>
 fn SwapMemory? swap_memory() => @pool() {
@@ -459,6 +461,7 @@ struct KsmMemory {
 }
 
 // Returns NOT_FOUND if the kernel was compiled without CONFIG_KSM
+
 <*
  Read kernel same-page merging statistics.
  @return `KsmMemory, or a fault.`
@@ -470,24 +473,24 @@ fn KsmMemory? ksm_memory() {
     ulong? shared = linsys::read_ulong_file("/sys/kernel/mm/ksm/pages_shared");
     if (catch err = shared) return linsys::NOT_FOUND~;
 
-    ksm.shared_bytes = shared * page_size;
+    ksm.shared_bytes = pages_to_bytes(shared, page_size)!;
 
     ulong? sharing = linsys::read_ulong_file("/sys/kernel/mm/ksm/pages_sharing");
     if (catch err = sharing) {
     } else {
-        ksm.sharing_bytes = sharing * page_size;
+        ksm.sharing_bytes = pages_to_bytes(sharing, page_size)!;
     }
 
     ulong? unshared = linsys::read_ulong_file("/sys/kernel/mm/ksm/pages_unshared");
     if (catch err = unshared) {
     } else {
-        ksm.unshared_bytes = unshared * page_size;
+        ksm.unshared_bytes = pages_to_bytes(unshared, page_size)!;
     }
 
     ulong? vol = linsys::read_ulong_file("/sys/kernel/mm/ksm/pages_volatile");
     if (catch err = vol) {
     } else {
-        ksm.volatile_bytes = vol * page_size;
+        ksm.volatile_bytes = pages_to_bytes(vol, page_size)!;
     }
 
     ulong? scans = linsys::read_ulong_file("/sys/kernel/mm/ksm/full_scans");
@@ -554,9 +557,77 @@ fn void test_memory_poller_poll_swap() @test {
     linsys::@tracker(; Allocator alloc) {
         MemoryPoller poller = memory::poller(alloc)!!;
         poller.@poll_swap(; sm) {
-            assert(sm.total > 0);
+            assert(sm.used <= sm.total && sm.free <= sm.total);
+            assert(sm.percent >= 0.0 && sm.percent <= 100.0);
         }!!;
 
         poller.close();
+    };
+}
+
+fn void test_memory_available_usage() @test {
+    VirtualMemory vm = finish_virtual_memory(
+        {
+            .total = 1000,
+            .available = 400,
+            .free = 100,
+            .buffers = 20,
+            .cached = 300,
+            .reclaimable = 40,
+            .shared = 10
+        },
+        true
+    )!!;
+
+    assert(vm.used == 600 && vm.percent == 60.0);
+
+    vm = finish_virtual_memory(vm, false)!!;
+    assert(vm.available == 450 && vm.used == 550);
+
+    vm.available = vm.total + 1;
+
+    if (catch err = finish_virtual_memory(vm, true)) {
+        assert(err == linsys::PARSE_ERROR);
+    } else {
+        assert(false);
+    }
+}
+
+fn void test_memory_parser_available_fixture() @test {
+    @pool() {
+        String data = "MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 400 kB\n"
+            "Buffers: 20 kB\nCached: 300 kB\nHugePages_Total: 3\nHugepagesize: 2048 kB\n";
+
+        CFile stream = libc::fmemopen(data.ptr, data.len, "r");
+        assert(stream != null);
+
+        File file = file::from_handle(stream);
+        defer (void)file.close();
+
+        VirtualMemory vm = parse_virtual_memory(&file)!!;
+        assert(vm.total == 1024000 && vm.available == 409600 && vm.used == 614400);
+        assert(vm.percent == 60.0 && vm.hugepages_total == 3 && vm.hugepage_size == 2097152);
+    };
+}
+
+fn void test_swap_parser_zero_fixture() @test {
+    @pool() {
+        String mem   = "SwapTotal: 0 kB\nSwapFree: 0 kB\n";
+        String stats = "pswpin 2\npswpout 3\npgfault 10\npgmajfault 1\n";
+        CFile a      = libc::fmemopen(mem.ptr, mem.len, "r");
+        CFile b      = libc::fmemopen(stats.ptr, stats.len, "r");
+
+        assert(a != null && b != null);
+
+        File meminfo = file::from_handle(a);
+        File vmstat  = file::from_handle(b);
+        defer (void)meminfo.close();
+        defer (void)vmstat.close();
+
+        SwapMemory sm = parse_swap_memory(&meminfo, &vmstat)!!;
+        ulong page    = system::get_page_size()!!;
+        assert(sm.total == 0 && sm.used == 0 && sm.free == 0 && sm.percent == 0.0);
+        assert(sm.sin == page * 2 && sm.sout == page * 3);
+        assert(sm.pgfault == 10 && sm.pgmajfault == 1);
     };
 }

@@ -1,6 +1,7 @@
 module linsys::network;
 import linsys @public;
 import std::io;
+import libc;
 import std::collections::list;
 import std::time;
 
@@ -105,37 +106,19 @@ fn NetIoCounters? parse_net_io_line(Allocator allocator, String line) @private =
 
     String[] fields = linsys::split_whitespace(line[idx + 1..].trim());
 
+    if (iface.len == 0 || fields.len < 16) return linsys::PARSE_ERROR~;
+
     ulong bytes_recv, packets_recv, errin, dropin;
     ulong bytes_sent, packets_sent, errout, dropout;
 
-    if (fields.len > 0) linsys::@try_field(
-        bytes_recv,
-        fields[0].to_ulong(),
-        "netiface::bytes_recv",
-        0
-    );
-    if (fields.len > 1) linsys::@try_field(
-        packets_recv,
-        fields[1].to_ulong(),
-        "netiface::packets_recv",
-        0
-    );
-    if (fields.len > 2) linsys::@try_field(errin, fields[2].to_ulong(), "netiface::errin", 0);
-    if (fields.len > 3) linsys::@try_field(dropin, fields[3].to_ulong(), "netiface::dropin", 0);
-    if (fields.len > 8) linsys::@try_field(
-        bytes_sent,
-        fields[8].to_ulong(),
-        "netiface::bytes_sent",
-        0
-    );
-    if (fields.len > 9) linsys::@try_field(
-        packets_sent,
-        fields[9].to_ulong(),
-        "netiface::packets_sent",
-        0
-    );
-    if (fields.len > 10) linsys::@try_field(errout, fields[10].to_ulong(), "netiface::errout", 0);
-    if (fields.len > 11) linsys::@try_field(dropout, fields[11].to_ulong(), "netiface::dropout", 0);
+    bytes_recv = fields[0].to_ulong()!;
+    packets_recv = fields[1].to_ulong()!;
+    errin = fields[2].to_ulong()!;
+    dropin = fields[3].to_ulong()!;
+    bytes_sent = fields[8].to_ulong()!;
+    packets_sent = fields[9].to_ulong()!;
+    errout = fields[10].to_ulong()!;
+    dropout = fields[11].to_ulong()!;
 
     return {
         .name = iface.copy(allocator),
@@ -162,14 +145,16 @@ fn void? parse_net_io(Allocator allocator, File* file, List{NetIoCounters}* list
             linsys::push_error("netio::line", linsys::PARSE_ERROR);
         }
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 }
 
 const Protocol[] ALL_PROTOCOLS = { TCP, UDP, TCP6, UDP6 };
 
 fn String protocol_file(Protocol proto) @private {
     switch (proto) {
-        case TCP: return "/proc/net/tcp";
-        case UDP: return "/proc/net/udp";
+        case TCP:  return "/proc/net/tcp";
+        case UDP:  return "/proc/net/udp";
         case TCP6: return "/proc/net/tcp6";
         case UDP6: return "/proc/net/udp6";
     }
@@ -196,11 +181,21 @@ fn Connection[]? connections(Allocator allocator, Protocol[] protos = ALL_PROTOC
         out.free();
     }
 
+    bool opened = false;
     foreach (proto : protos) {
-        File file = file::open(protocol_file(proto), "r")!;
+        File? file = file::open(protocol_file(proto), "r");
+        if (catch err = file) {
+            if (err != io::FILE_NOT_FOUND) return err~;
+            linsys::push_error("connections::protocol", linsys::NOT_SUPPORTED);
+            continue;
+        }
+
         defer (void)file.close();
+        opened = true;
         read_system_connections(allocator, proto, &file, &out)!;
     }
+
+    if (!opened && protos.len > 0) return linsys::NOT_SUPPORTED~;
 
     Connection[] result = out.to_array(allocator);
     transferred = true;
@@ -291,6 +286,11 @@ fn NetConnPoller? poller(Allocator allocator, Protocol[] protos = ALL_PROTOCOLS)
         File? maybe_file = file::open(protocol_file(proto), "r");
 
         if (catch err = maybe_file) {
+            if (err == io::FILE_NOT_FOUND) {
+                linsys::push_error("connections::protocol", linsys::NOT_SUPPORTED);
+                continue;
+            }
+
             for (usz i = 0; i < p.count; i++) {
                 (void)p.files[i].close();
             }
@@ -302,6 +302,11 @@ fn NetConnPoller? poller(Allocator allocator, Protocol[] protos = ALL_PROTOCOLS)
         p.protos[p.count] = proto;
         p.files[p.count] = maybe_file;
         p.count++;
+    }
+
+    if (p.count == 0 && protos.len > 0) {
+        p.list.free();
+        return linsys::NOT_SUPPORTED~;
     }
 
     return p;
@@ -460,18 +465,17 @@ fn void? read_system_connections(
         ushort lport = (ushort)parsed_local;
         ushort rport = (ushort)parsed_remote;
 
+        String? local  = linsys::parse_ip(tmem, local_addr, is_v6);
+        String? remote = linsys::parse_ip(tmem, remote_addr, is_v6);
+        if (catch local, remote) {
+            linsys::push_error("connection::address", linsys::PARSE_ERROR);
+            continue;
+        }
+
         out.push(
             {
-                .local_addr = is_v6 ? linsys::ip_to_string_v6(
-                    allocator,
-                    linsys::parse_addr6(local_addr)
-                )
-                    : linsys::ip_to_string(allocator, linsys::parse_addr(local_addr)),
-                .remote_addr = is_v6 ? linsys::ip_to_string_v6(
-                    allocator,
-                    linsys::parse_addr6(remote_addr)
-                )
-                    : linsys::ip_to_string(allocator, linsys::parse_addr(remote_addr)),
+                .local_addr = local.copy(allocator),
+                .remote_addr = remote.copy(allocator),
                 .local_port = lport,
                 .remote_port = rport,
                 .state = linsys::tcp_state(fields[3]),
@@ -479,6 +483,8 @@ fn void? read_system_connections(
             }
         );
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 }
 
 extern fn ZString inet_ntop(CInt af, void* src, char* dst, uint size) @private;
@@ -583,7 +589,6 @@ constdef NetDuplex : int {
     FULL    = 2,
 }
 
-
 <*
  Read interface flags, link state and hardware attributes.
  @param allocator : `Allocator for the returned data.`
@@ -655,9 +660,11 @@ fn NetIfStats[]? interface_stats(Allocator allocator) => @pool() {
             defer (void)f.close();
             if (try String raw = linsys::read_file(f)) {
                 long? parsed_speed = raw.trim().to_long();
-                if (catch parsed_speed) continue;
-                st.speed = (int)parsed_speed;
-                if (st.speed < 0) st.speed = 0;
+                if (catch err = parsed_speed) {
+                    linsys::push_error("netifstats::speed", err);
+                } else if (parsed_speed >= 0 && parsed_speed <= int::max) {
+                    st.speed = (int)parsed_speed;
+                }
             }
         }
 
@@ -668,7 +675,7 @@ fn NetIfStats[]? interface_stats(Allocator allocator) => @pool() {
                 switch (raw.trim()) {
                     case "full": st.duplex = NetDuplex.FULL;
                     case "half": st.duplex = NetDuplex.HALF;
-                    default: st.duplex = NetDuplex.UNKNOWN;
+                    default:     st.duplex = NetDuplex.UNKNOWN;
                 }
             }
         }
@@ -714,7 +721,7 @@ fn void NetIfStats.free(self, Allocator allocator) => linsys::free_fields(self, 
 
 
 <*
- Per-second traffic, packet and error rates over one sampling interval.
+ Per-second traffic, packet, error and drop rates over one sampling interval.
 *>
 struct NetIoRates {
     double bytes_sent_per_sec;
@@ -726,21 +733,23 @@ struct NetIoRates {
 }
 
 <*
- Compute byte, packet and error rates per second. A nonpositive interval produces zero rates.
+ Compute byte, packet, error and drop rates per second. Invalid intervals or mismatched
+ interfaces produce zero rates. Counter resets are reported through field errors.
  @param previous : `Earlier counter reading.`
  @param current : `Later reading from the same source.`
  @param elapsed_seconds : `Time between readings in seconds.`
- @return `Traffic and error rates for the interval.`
+ @return `Traffic, error and drop rates for the interval.`
 *>
 fn NetIoRates io_rates(NetIoCounters previous, NetIoCounters current, double elapsed_seconds) {
     NetIoRates rates = { };
 
-    if (elapsed_seconds <= 0.0) return rates;
+    if (!linsys::valid_interval(elapsed_seconds) || previous.name != current.name) {
+        linsys::push_error("netrates::sample", linsys::INVALID_ARGUMENT);
+        return rates;
+    }
 
-    ulong sent         = 0;
-    ulong recv         = 0;
-    ulong packets_sent = 0;
-    ulong packets_recv = 0;
+    ulong sent, recv, packets_sent, packets_recv;
+    ulong errin, errout, dropin, dropout;
 
     linsys::@try_field(
         sent,
@@ -748,25 +757,46 @@ fn NetIoRates io_rates(NetIoCounters previous, NetIoCounters current, double ela
         "netrates::bytes_sent",
         0
     );
-
     linsys::@try_field(
         recv,
         system::counter_delta(previous.bytes_recv, current.bytes_recv),
         "netrates::bytes_recv",
         0
     );
-
     linsys::@try_field(
         packets_sent,
         system::counter_delta(previous.packets_sent, current.packets_sent),
         "netrates::packets_sent",
         0
     );
-
     linsys::@try_field(
         packets_recv,
         system::counter_delta(previous.packets_recv, current.packets_recv),
         "netrates::packets_recv",
+        0
+    );
+    linsys::@try_field(
+        errin,
+        system::counter_delta(previous.errin, current.errin),
+        "netrates::errin",
+        0
+    );
+    linsys::@try_field(
+        errout,
+        system::counter_delta(previous.errout, current.errout),
+        "netrates::errout",
+        0
+    );
+    linsys::@try_field(
+        dropin,
+        system::counter_delta(previous.dropin, current.dropin),
+        "netrates::dropin",
+        0
+    );
+    linsys::@try_field(
+        dropout,
+        system::counter_delta(previous.dropout, current.dropout),
+        "netrates::dropout",
         0
     );
 
@@ -774,6 +804,8 @@ fn NetIoRates io_rates(NetIoCounters previous, NetIoCounters current, double ela
     rates.bytes_recv_per_sec = (double)recv / elapsed_seconds;
     rates.packets_sent_per_sec = (double)packets_sent / elapsed_seconds;
     rates.packets_recv_per_sec = (double)packets_recv / elapsed_seconds;
+    rates.errors_per_sec = ((double)errin + (double)errout) / elapsed_seconds;
+    rates.drops_per_sec = ((double)dropin + (double)dropout) / elapsed_seconds;
 
     return rates;
 }
@@ -802,6 +834,7 @@ fn NetIoCounters? io_counters_pernic(Allocator allocator, String iface) => @pool
 
         return parse_net_io_line(allocator, line);
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     return linsys::NOT_FOUND~;
 }
@@ -839,7 +872,7 @@ fn SockStat? sockstat() => @pool() {
         String[] fields = linsys::split_whitespace(line[colon + 1..].trim());
 
         if (key == "sockets") {
-            for (usz i = 0; i < fields.len; i += 2) {
+            for (usz i = 0; i + 1 < fields.len; i += 2) {
                 if (fields[i] == "used") {
                     linsys::@try_field(
                         stats.sockets_used,
@@ -850,7 +883,7 @@ fn SockStat? sockstat() => @pool() {
                 }
             }
         } else if (key == "TCP") {
-            for (usz i = 0; i < fields.len; i += 2) {
+            for (usz i = 0; i + 1 < fields.len; i += 2) {
                 String subkey = fields[i];
                 if (i + 1 >= fields.len) break;
 
@@ -892,7 +925,7 @@ fn SockStat? sockstat() => @pool() {
                 }
             }
         } else if (key == "UDP") {
-            for (usz i = 0; i < fields.len; i += 2) {
+            for (usz i = 0; i + 1 < fields.len; i += 2) {
                 if (fields[i] == "inuse") {
                     linsys::@try_field(
                         stats.udp_inuse,
@@ -904,6 +937,7 @@ fn SockStat? sockstat() => @pool() {
             }
         }
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     return stats;
 }
@@ -976,4 +1010,44 @@ fn void test_net_if_addr() @test {
         if (catch addrs) return;
         addrs.free(alloc);
     };
+}
+
+
+fn void test_net_io_line_values() @test {
+    @pool() {
+        NetIoCounters c = parse_net_io_line(tmem, "eth0: 100 2 3 4 0 0 0 0 200 6 7 8 0 0 0 0")!!;
+        assert(c.name == "eth0");
+        assert(c.bytes_recv == 100 && c.bytes_sent == 200);
+        assert(c.errin == 3 && c.errout == 7 && c.dropout == 8);
+
+        if (catch err = parse_net_io_line(tmem, "eth0: 1 2")) {
+            assert(err == linsys::PARSE_ERROR);
+        } else {
+            assert(false);
+        }
+    };
+}
+
+fn void test_net_io_rates_values() @test {
+    NetIoCounters a = { .name = "eth0" };
+    NetIoCounters b = {
+        .name = "eth0",
+        .bytes_sent = 100,
+        .bytes_recv = 200,
+        .packets_sent = 8,
+        .packets_recv = 10,
+        .errin = 2,
+        .errout = 4,
+        .dropin = 6,
+        .dropout = 8
+    };
+    NetIoRates r = io_rates(a, b, 2.0);
+
+    assert(r.bytes_sent_per_sec == 50.0 && r.bytes_recv_per_sec == 100.0);
+    assert(r.packets_sent_per_sec == 4.0 && r.packets_recv_per_sec == 5.0);
+    assert(r.errors_per_sec == 3.0 && r.drops_per_sec == 7.0);
+    assert(io_rates(a, b, 0.0).bytes_recv_per_sec == 0.0);
+    assert(io_rates(b, a, 1.0).bytes_recv_per_sec == 0.0);
+    b.name = "eth1";
+    assert(io_rates(a, b, 2.0).bytes_recv_per_sec == 0.0);
 }

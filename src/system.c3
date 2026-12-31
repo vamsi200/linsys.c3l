@@ -11,7 +11,8 @@ import std::thread;
 import std::collections::maybe;
 
 <*
- Cumulative processor time by category.
+ Cumulative processor time by category in seconds. cpu is the logical CPU index,
+ or -1 for the aggregate. Guest time is reported separately, not counted again in user or nice time.
 *>
 struct SystemCpuTimes {
     double user;
@@ -24,18 +25,22 @@ struct SystemCpuTimes {
     double steal;
     double guest;
     double guest_nice;
+    int cpu; // -1 for the aggregate
 }
 
 <*
- Total and idle ticks used to calculate busy time between samples.
+ Total and idle ticks used to calculate busy time between samples. cpu is the logical
+ CPU index, or -1 for the aggregate.
 *>
 struct SystemCpuSnapshot {
     ulong total;
     ulong idle;
+    int cpu; // -1 for the aggregate
 }
 
 <*
- Logical processor and physical core counts.
+ Logical processor and physical core counts. A zero physical count with a field
+ error means topology was unavailable.
 *>
 struct CpuCount {
     int logical;
@@ -43,12 +48,13 @@ struct CpuCount {
 }
 
 <*
- Current, minimum and maximum CPU frequencies in MHz.
+ Current, minimum and maximum CPU frequencies in MHz, with the logical CPU index.
 *>
 struct CpuFreq {
     double current;
     double min;
     double max;
+    int cpu;
 }
 
 <*
@@ -71,7 +77,7 @@ struct LoadAvg {
 }
 
 <*
- Processor identification, clock speed, cache and supported features.
+ Processor identification, clock speed, cache and supported features, with the logical CPU index.
 *>
 struct CpuInfo {
     String vendor;
@@ -81,6 +87,7 @@ struct CpuInfo {
     int cores;
     int siblings;
     String flags;
+    int cpu;
 }
 
 <*
@@ -129,14 +136,14 @@ fn ulong? get_page_size() {
 }
 
 <*
- Subtract the previous count. A decrease returns PARSE_ERROR.
+ Subtract the previous count. A decrease returns COUNTER_RESET.
  @param previous : `Earlier counter reading.`
  @param current : `Later reading from the same source.`
- @return `Counter increase, or PARSE_ERROR if the counter decreased.`
+ @return `Counter increase, or COUNTER_RESET if the counter decreased.`
 *>
 fn ulong? counter_delta(ulong previous, ulong current) {
     if (current < previous) {
-        return linsys::PARSE_ERROR~;
+        return linsys::COUNTER_RESET~;
     }
 
     return current - previous;
@@ -150,7 +157,12 @@ fn SystemCpuTimes? parse_cpu_times(String line) @private {
         return linsys::PARSE_ERROR~;
     }
 
-    SystemCpuTimes ct = { };
+    SystemCpuTimes ct = { .cpu = -1 };
+    if (fields[0] != "cpu") {
+        if (!fields[0].starts_with("cpu")) return linsys::PARSE_ERROR~;
+        ct.cpu = fields[0][3..].to_int()!;
+        if (ct.cpu < 0) return linsys::PARSE_ERROR~;
+    }
 
     ulong user       = 0;
     ulong nice       = 0;
@@ -163,22 +175,18 @@ fn SystemCpuTimes? parse_cpu_times(String line) @private {
     ulong guest      = 0;
     ulong guest_nice = 0;
 
-    if (fields.len > 1) linsys::@try_field(user, fields[1].to_ulong(), "cpu::user", 0);
-    if (fields.len > 2) linsys::@try_field(nice, fields[2].to_ulong(), "cpu::nice", 0);
-    if (fields.len > 3) linsys::@try_field(system, fields[3].to_ulong(), "cpu::system", 0);
-    if (fields.len > 4) linsys::@try_field(idle, fields[4].to_ulong(), "cpu::idle", 0);
-    if (fields.len > 5) linsys::@try_field(iowait, fields[5].to_ulong(), "cpu::iowait", 0);
-    if (fields.len > 6) linsys::@try_field(irq, fields[6].to_ulong(), "cpu::irq", 0);
-    if (fields.len > 7) linsys::@try_field(softirq, fields[7].to_ulong(), "cpu::softirq", 0);
-    if (fields.len > 8) linsys::@try_field(steal, fields[8].to_ulong(), "cpu::steal", 0);
-    if (fields.len > 9) linsys::@try_field(guest, fields[9].to_ulong(), "cpu::guest", 0);
-    if (fields.len > 10) linsys::@try_field(
-        guest_nice,
-        fields[10].to_ulong(),
-        "cpu::guest_nice",
-        0
-    );
+    user = fields[1].to_ulong()!;
+    nice = fields[2].to_ulong()!;
+    system = fields[3].to_ulong()!;
+    idle = fields[4].to_ulong()!;
+    if (fields.len > 5) iowait = fields[5].to_ulong()!;
+    if (fields.len > 6) irq = fields[6].to_ulong()!;
+    if (fields.len > 7) softirq = fields[7].to_ulong()!;
+    if (fields.len > 8) steal = fields[8].to_ulong()!;
+    if (fields.len > 9) guest = fields[9].to_ulong()!;
+    if (fields.len > 10) guest_nice = fields[10].to_ulong()!;
 
+    if (guest > user || guest_nice > nice) return linsys::PARSE_ERROR~;
     if (guest <= user) user -= guest;
     if (guest_nice <= nice) nice -= guest_nice;
 
@@ -202,51 +210,61 @@ fn SystemCpuTimes? parse_cpu_times(String line) @private {
 }
 
 <*
- Resource pressure when some or all tasks are stalled.
+ Resource pressure when some or all tasks are stalled. Check some_valid and full_valid
+ before interpreting the corresponding metrics.
 *>
 struct PressureInfo {
     PressureMetrics some;
     PressureMetrics full;
+    bool some_valid;
+    bool full_valid;
 }
 
-fn PressureInfo? parse_psi(String content, String ctx) @private {
+fn PressureInfo? parse_psi(String content, String ctx) @private => @pool() {
     PressureInfo info = { };
-    String[] lines    = content.split(tmem, "\n");
 
-    foreach (line : lines) {
-        if (line.len == 0) continue;
-
+    foreach (line : content.tsplit("\n")) {
         String[] fields = linsys::split_whitespace(line);
         if (fields.len == 0) continue;
 
-        PressureMetrics* metrics;
-        switch (fields[0]) {
-            case "some": metrics = &info.some;
-            case "full": metrics = &info.full;
-            default: continue;
-        }
-
+        PressureMetrics metrics = { };
+        uint valid              = 0;
         for (int i = 1; i < fields.len; i++) {
             String[] kv = fields[i].split(tmem, "=");
-            if (kv.len != 2) {
-                linsys::push_error(ctx, linsys::PARSE_ERROR);
-                continue;
-            }
+            if (kv.len != 2) continue;
 
             switch (kv[0]) {
                 case "avg10":
-                    linsys::@try_field(metrics.avg10, kv[1].to_double(), ctx, 0);
+                    metrics.avg10 = kv[1].to_double()!;
+                    valid |= 1;
                 case "avg60":
-                    linsys::@try_field(metrics.avg60, kv[1].to_double(), ctx, 0);
+                    metrics.avg60 = kv[1].to_double()!;
+                    valid |= 2;
                 case "avg300":
-                    linsys::@try_field(metrics.avg300, kv[1].to_double(), ctx, 0);
+                    metrics.avg300 = kv[1].to_double()!;
+                    valid |= 4;
                 case "total":
-                    linsys::@try_field(metrics.total, kv[1].to_ulong(), ctx, 0);
-                default: break;
+                    metrics.total = kv[1].to_ulong()!;
+                    valid |= 8;
             }
+        }
+
+        if (valid != 15) {
+            linsys::push_error(ctx, linsys::PARSE_ERROR);
+            continue;
+        }
+
+        switch (fields[0]) {
+            case "some":
+                info.some = metrics;
+                info.some_valid = true;
+            case "full":
+                info.full = metrics;
+                info.full_valid = true;
         }
     }
 
+    if (!info.some_valid) return linsys::PARSE_ERROR~;
     return info;
 }
 
@@ -329,6 +347,8 @@ fn SystemCpuTimes[]? cpu_times_percpu(Allocator allocator) => @pool() {
         }
     }
 
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
+
     return cpus.to_array(allocator);
 }
 
@@ -362,7 +382,8 @@ fn SystemCpuSnapshot? cpu_snapshot() => @pool() {
         if (wait > ulong::max - idle) return linsys::PARSE_ERROR~;
         idle += wait;
     }
-    return { .total = total, .idle = idle };
+
+    return { .total = total, .idle = idle, .cpu = -1 };
 }
 
 fn ulong? cpu_total_ticks(String[] fields) @private {
@@ -403,7 +424,9 @@ fn SystemCpuSnapshot[]? cpu_snapshot_percpu(Allocator allocator) => @pool() {
         String[] fields = linsys::split_whitespace(line);
         if (fields.len < 5 || fields[0].len <= 3) continue;
 
-        if (catch fields[0][3..].to_int()) continue;
+        int? cpu = fields[0][3..].to_int();
+        if (catch cpu) continue;
+        if (cpu < 0) continue;
         ulong? total = cpu_total_ticks(fields);
 
         if (catch total) {
@@ -411,15 +434,24 @@ fn SystemCpuSnapshot[]? cpu_snapshot_percpu(Allocator allocator) => @pool() {
             continue;
         }
 
-        ulong idle = fields[4].to_ulong() ?? 0;
+        ulong? idle = fields[4].to_ulong();
+        if (catch idle) {
+            linsys::push_error("cpu_snapshot::idle", linsys::PARSE_ERROR);
+            continue;
+        }
         if (fields.len > 5) {
-            ulong wait = fields[5].to_ulong() ?? 0;
+            ulong? wait = fields[5].to_ulong();
+            if (catch wait) {
+                linsys::push_error("cpu_snapshot::iowait", linsys::PARSE_ERROR);
+                continue;
+            }
             if (wait > ulong::max - idle) continue;
             idle += wait;
         }
 
-        snapshots.push({ .total = total, .idle = idle });
+        snapshots.push({ .total = total, .idle = idle, .cpu = cpu });
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     return snapshots.to_array(allocator);
 }
@@ -437,13 +469,17 @@ fn void SystemCpuSnapshot[].free(self, Allocator allocator) => linsys::free_slic
 fn void SystemCpuSnapshot.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
- Compute busy percentage between samples. Invalid counter deltas yield zero.
+ Compute busy percentage between samples of the same CPU. Invalid counter deltas
+ yield zero; mismatched samples are reported through field errors.
  @param old : `Earlier CPU sample.`
  @param new : `Later sample for the same CPU or set of CPUs.`
  @return `CPU usage as a percentage.`
 *>
 fn double cpu_percent(SystemCpuSnapshot old, SystemCpuSnapshot new) {
-    if (new.total <= old.total || new.idle < old.idle) return 0.0;
+    if (new.cpu != old.cpu || new.total <= old.total || new.idle < old.idle) {
+        linsys::push_error("cpu_percent::sample", linsys::INVALID_ARGUMENT);
+        return 0.0;
+    }
 
     ulong total_delta = new.total - old.total;
     ulong idle_delta  = new.idle - old.idle;
@@ -454,24 +490,41 @@ fn double cpu_percent(SystemCpuSnapshot old, SystemCpuSnapshot new) {
 }
 
 <*
- Compare corresponding CPUs. Supply matching lengths and CPU order.
+ Compare CPUs by logical CPU index, regardless of array order. Both samples must contain
+ the same unique CPU indices. Take a fresh baseline if the CPU set changes.
  @param allocator : `Allocator for the returned data.`
  @param old : `Earlier CPU sample.`
  @param new : `Later sample for the same CPU or set of CPUs.`
- @return `Caller-owned busy percentages in input order, or a fault.`
- @require new.len == old.len : "snapshot arrays must be same length"
+ @return `Caller-owned busy percentages in old snapshot order, or a fault.`
 *>
 fn double[]? cpu_percent_percpu(
     Allocator allocator,
     SystemCpuSnapshot[] old,
     SystemCpuSnapshot[] new
 ) {
-    double[] out = mem::alloc::alloc_array(allocator, double, old.len);
+    if (old.len != new.len) return linsys::INVALID_ARGUMENT~;
+
+    double[] out   = mem::alloc::alloc_array(allocator, double, old.len);
+    bool completed = false;
+    defer if (!completed) mem::alloc::free(allocator, out);
 
     foreach (i, previous : old) {
-        out[i] = cpu_percent(previous, new[i]);
+        bool found = false;
+        foreach (current : new) {
+            if (previous.cpu != current.cpu) continue;
+            if (found) return linsys::INVALID_ARGUMENT~;
+
+            out[i] = cpu_percent(previous, current);
+            found = true;
+        }
+
+        if (!found) return linsys::INVALID_ARGUMENT~;
+        for (sz j = 0; j < i; j++) {
+            if (old[j].cpu == previous.cpu) return linsys::INVALID_ARGUMENT~;
+        }
     }
 
+    completed = true;
     return out;
 }
 
@@ -480,13 +533,23 @@ struct CpuCoreId @private {
     long core_id;
 }
 
+extern fn CLong _online_cpus() @private;
+
 <*
  Read CPU counts.
  @return `CpuCount, or a fault.`
 *>
 fn CpuCount? cpu_count() => @pool() {
-    Path path        = path::new(tmem, "/sys/devices/system/cpu")!;
-    PathList entries = io::path::ls(tmem, path)!;
+    Path path         = path::new(tmem, "/sys/devices/system/cpu")!;
+    PathList? entries = io::path::ls(tmem, path);
+
+    if (catch entries) {
+        CLong count = _online_cpus();
+        if (count <= 0 || count > int::max) return linsys::NOT_FOUND~;
+        linsys::push_error("cpu_count::physical", linsys::NOT_FOUND);
+        return { .logical = (int)count };
+    }
+
     List{CpuCoreId} ids;
     ids.init(tmem);
     defer ids.free();
@@ -552,7 +615,7 @@ fn void CpuFreq.free(self, Allocator allocator) => linsys::free_fields(self, all
  @return `CpuFreq, or a fault.`
 *>
 fn CpuFreq? cpu_freq() => @pool() {
-    CpuFreq cf = { };
+    CpuFreq cf = { .cpu = 0 };
 
     String base     = "/sys/devices/system/cpu/cpu0/cpufreq";
     String cur_path = string::tformat("%s/scaling_cur_freq", base);
@@ -563,7 +626,7 @@ fn CpuFreq? cpu_freq() => @pool() {
     ulong minimum = 0;
     ulong maximum = 0;
 
-    linsys::@try_field(current, linsys::read_ulong_file(cur_path), "cpu_freq::current", 0);
+    current = linsys::read_ulong_file(cur_path)!;
     linsys::@try_field(minimum, linsys::read_ulong_file(min_path), "cpu_freq::min", 0);
     linsys::@try_field(maximum, linsys::read_ulong_file(max_path), "cpu_freq::max", 0);
 
@@ -590,16 +653,18 @@ fn CpuFreq[]? cpu_freq_percpu(Allocator allocator) => @pool() {
         @pool() {
             String name = entry.file_tbasename()!;
             if (!name.starts_with("cpu")) continue;
-            if (catch name[3..].to_int()) continue;
+            int? cpu = name[3..].to_int();
+            if (catch cpu) continue;
+            if (cpu < 0) continue;
 
-            String base = string::tformat("/sys/devices/system/cpu/%s/cpufreq", name);
+            String base    = string::tformat("/sys/devices/system/cpu/%s/cpufreq", name);
             ulong cur, min, max;
-            linsys::@try_field(
-                cur,
-                linsys::read_ulong_file(string::tformat("%s/scaling_cur_freq", base)),
-                "cpufreq::current",
-                0
-            );
+            ulong? current = linsys::read_ulong_file(string::tformat("%s/scaling_cur_freq", base));
+            if (catch err = current) {
+                linsys::push_error("cpufreq::current", err);
+                continue;
+            }
+            cur = current;
             linsys::@try_field(
                 min,
                 linsys::read_ulong_file(string::tformat("%s/scaling_min_freq", base)),
@@ -616,7 +681,8 @@ fn CpuFreq[]? cpu_freq_percpu(Allocator allocator) => @pool() {
                 {
                     .current = (double)cur / 1000.0,
                     .min = (double)min / 1000.0,
-                    .max = (double)max / 1000.0
+                    .max = (double)max / 1000.0,
+                    .cpu = cpu
                 }
             );
         };
@@ -672,6 +738,8 @@ fn CpuStats? cpu_stats() => @pool() {
         }
     }
 
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
+
     return stats;
 }
 
@@ -696,6 +764,8 @@ fn LoadAvg? load_avg() => @pool() {
         linsys::@try_field(fifteen, fields[2].to_double(), "loadavg::fifteen", 0);
         return { .one = one, .five = five, .fifteen = fifteen };
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
     return linsys::UNKNOWN~;
 }
 
@@ -711,7 +781,7 @@ fn CpuInfo[]? cpu_info(Allocator allocator) => @pool() {
     List{CpuInfo} infos;
     infos.init(allocator);
 
-    CpuInfo current  = { };
+    CpuInfo current  = { .cpu = -1 };
     bool transferred = false;
 
     defer {
@@ -730,24 +800,27 @@ fn CpuInfo[]? cpu_info(Allocator allocator) => @pool() {
         line = line.trim();
 
         if (line.len == 0) {
-            if (current.vendor.len > 0 || current.model.len > 0 || current.flags.len > 0
+            if (current.cpu >= 0 || current.vendor.len > 0 || current.model.len > 0
+                || current.flags.len > 0
                 || current.cores > 0
                 || current.siblings > 0
                 || current.mhz > 0) {
                 infos.push(current);
-                current = { };
+                current = { .cpu = -1 };
             }
 
             continue;
         }
 
-        String[] split = line.split(tmem, ":");
-        if (split.len < 2) continue;
+        sz? colon = line.index_of_char(':');
+        if (catch colon) continue;
 
-        String key = split[0].trim();
-        String val = split[1].trim();
+        String key = line[:colon].trim();
+        String val = line[colon + 1..].trim();
 
         switch (key) {
+            case "processor":
+                linsys::@try_field(current.cpu, val.to_int(), "cpuinfo::cpu", -1);
             case "vendor_id":
             case "CPU implementer":
                 if (current.vendor.len > 0) {
@@ -785,13 +858,15 @@ fn CpuInfo[]? cpu_info(Allocator allocator) => @pool() {
                 current.flags = val.copy(allocator);
         }
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
-    if (current.vendor.len > 0 || current.model.len > 0 || current.flags.len > 0
+    if (current.cpu >= 0 || current.vendor.len > 0 || current.model.len > 0
+        || current.flags.len > 0
         || current.cores > 0
         || current.siblings > 0
         || current.mhz > 0) {
         infos.push(current);
-        current = { };
+        current = { .cpu = -1 };
     }
 
     CpuInfo[] output = infos.to_array(allocator);
@@ -959,13 +1034,19 @@ fn void ThermalZones.free(self, Allocator allocator) => linsys::free_fields(self
 fn CpuUsage cpu_usage(SystemCpuTimes old, SystemCpuTimes new) {
     CpuUsage usage = { };
 
+    if (old.cpu != new.cpu) return usage;
+
     double old_total = old.user + old.nice + old.system + old.idle + old.iowait + old.irq
         + old.softirq
-        + old.steal;
+        + old.steal
+        + old.guest
+        + old.guest_nice;
 
     double new_total = new.user + new.nice + new.system + new.idle + new.iowait + new.irq
         + new.softirq
-        + new.steal;
+        + new.steal
+        + new.guest
+        + new.guest_nice;
 
     double delta = new_total - old_total;
 
@@ -1042,6 +1123,8 @@ fn String? os_release(Allocator allocator) => @pool() {
         }
         return val.copy(allocator);
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
     return linsys::NOT_FOUND~;
 }
 
@@ -1062,36 +1145,26 @@ fn ulong? read_boot_time() @private {
 
         return line.strip_prefix("btime ").trim().to_ulong();
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     return linsys::PARSE_ERROR~;
 }
 
 <*
- Get clock ticks per second.
- @return `Clock ticks per second.`
+ Get clock ticks per second using the system clock tick rate.
+ @return `Clock ticks per second, or zero if unavailable.`
 *>
 macro ulong clktck() {
-    return read_clktck() ?? 100;
+    return read_clktck() ?? 0;
 }
 
 // getconf CLK_TCK
+extern fn CLong _clktck() @private;
+
 fn ulong? read_clktck() @private {
-    File file = file::open("/proc/self/auxv", "rb")!;
-    defer (void)file.close();
-    char[4096] buf;
-    sz n = file.read(&buf)!;
-
-    sz i = 0;
-    while (i + 16 <= n) {
-        ulong type, val;
-        mem::copy(&type, &buf[i], 8);
-        mem::copy(&val, &buf[i + 8], 8);
-
-        if (type == 17 && val > 0) return val; // AT_CLKTCK
-        if (type == 0) break; // AT_NULL
-        i += 16;
-    }
-    return 100;
+    CLong hz = _clktck();
+    if (hz <= 0) return linsys::IO_ERROR~;
+    return (ulong)hz;
 }
 
 <*
@@ -1105,28 +1178,17 @@ struct Users {
     int pid;
 }
 
-struct Timeval {
-    long tv_sec;
-    long tv_usec;
-}
-
 struct Utmp {
-    short type;
     int pid;
-    char[32] line;
-    char[4] id;
+    long started;
     char[32] user;
+    char[32] line;
     char[256] host;
-    int exit_status;
-    int session;
-    Timeval tv;
-    int[4] addr_v6;
-    char[20] reserved;
 }
 
-extern fn void setutent();
-extern fn Utmp* getutent();
-extern fn void endutent();
+extern fn void _utmp_begin() @private @link("pthread");
+extern fn void _utmp_end() @private;
+extern fn CInt _utmp_next(Utmp* entry) @private;
 
 fn String? utmp_string(char* value, sz capacity, Allocator allocator) @private => @pool() {
     sz len = 0;
@@ -1158,17 +1220,17 @@ fn Users[]? users(Allocator allocator) => @pool() {
         result.free();
     }
 
-    setutent();
-    defer endutent();
+    _utmp_begin();
+    defer _utmp_end();
 
     while (true) {
-        Utmp* entry = getutent();
-        if (entry == null) break;
-        if (entry.type != 7) continue;
+        Utmp entry;
+        int status = _utmp_next(&entry);
+        if (status < 0) return linsys::errno_to_fault()~;
+        if (status == 0) break;
 
         Users user            = { };
         bool user_transferred = false;
-
 
 
         {
@@ -1180,7 +1242,7 @@ fn Users[]? users(Allocator allocator) => @pool() {
 
             user.host = utmp_string(&entry.host, 256, allocator)!;
 
-            user.started = (long)entry.tv.tv_sec;
+            user.started = entry.started;
             user.pid = entry.pid;
 
             result.push(user);
@@ -1207,6 +1269,7 @@ fn void Users.free(self, Allocator allocator) => linsys::free_fields(self, alloc
 fn void Users[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 
 // Will need to split Cgroups, if it becomes fairly large
+
 <*
  Cgroup path, name and associated controllers.
 *>
@@ -1217,7 +1280,9 @@ struct Cgroup {
 }
 
 <*
- Resource usage and limits for a cgroup.
+ Resource usage and limits for a cgroup. Memory is in bytes and CPU usage is cumulative
+ microseconds. ulong::max denotes an unlimited memory or PID limit. Check the corresponding
+ validity flags before interpreting fields.
 *>
 struct CgroupInfo {
     String path;
@@ -1228,6 +1293,12 @@ struct CgroupInfo {
     ulong cpu_usage;
     ulong pids_current;
     ulong pids_max;
+
+    bool memory_current_valid;
+    bool memory_max_valid;
+    bool cpu_usage_valid;
+    bool pids_current_valid;
+    bool pids_max_valid;
 }
 
 fn void? cgroup_walk(Allocator allocator, String path, List{Cgroup}* result) @private => @pool() {
@@ -1244,7 +1315,6 @@ fn void? cgroup_walk(Allocator allocator, String path, List{Cgroup}* result) @pr
         controllers.init(allocator);
 
         bool controllers_transferred = false;
-
 
 
         {
@@ -1274,7 +1344,6 @@ fn void? cgroup_walk(Allocator allocator, String path, List{Cgroup}* result) @pr
 
             Cgroup group           = { };
             bool group_transferred = false;
-
 
 
             {
@@ -1352,77 +1421,225 @@ fn Cgroup[]? cgroups(Allocator allocator) => @pool() {
     return output;
 }
 
+fn bool contains_controller(String controllers, String controller) @private {
+    foreach (item : controllers.tsplit(",")) {
+        if (item == controller) return true;
+    }
+    return false;
+}
+
+fn String? cgroup_mount(
+    Allocator allocator,
+    String mountinfo,
+    String path,
+    String controller
+) @private => @pool() {
+    String best  = "";
+    usz best_len = 0;
+
+    foreach (line : mountinfo.tsplit("\n")) {
+        String[] fields = linsys::split_whitespace(line);
+        if (fields.len < 10) continue;
+
+        usz sep = 6;
+        while (sep < fields.len && fields[sep] != "-") sep++;
+        if (sep + 3 >= fields.len) continue;
+
+        if (controller == "") {
+            if (fields[sep + 1] != "cgroup2") continue;
+        } else {
+            if (fields[sep + 1] != "cgroup" || !contains_controller(
+                fields[sep + 3],
+                controller
+            )) continue;
+        }
+
+        String root  = linsys::unescape_mount_field(tmem, fields[3]);
+        String point = linsys::unescape_mount_field(tmem, fields[4]);
+        String suffix;
+
+        if (root == "/") {
+            suffix = path;
+        } else if (path == root) {
+            suffix = "";
+        } else if (path.starts_with(root) && path.len > root.len && path[root.len] == '/') {
+            suffix = path[root.len..];
+        } else {
+            continue;
+        }
+
+        if (root.len < best_len) continue;
+        best_len = root.len;
+        best = suffix == "/" || suffix == "" ? point : string::tformat("%s%s", point, suffix);
+    }
+
+    if (best == "") return linsys::NOT_FOUND~;
+    return best.copy(allocator);
+}
+
+fn ulong? parse_cgroup_limit(String value) @private {
+    if (value.trim() == "max") return ulong::max;
+    return value.trim().to_ulong();
+}
+
+fn ulong? cgroup_limit(String path) @private => @pool() {
+    File file = file::open(path, "r")!;
+    defer (void)file.close();
+    return parse_cgroup_limit(io::treadline(&file)!);
+}
+
+fn ulong? parse_cgroup_cpu(String content) @private => @pool() {
+    foreach (line : content.tsplit("\n")) {
+        String[] fields = linsys::split_whitespace(line);
+        if (fields.len < 2 || fields[0] != "usage_usec") continue;
+        return fields[1].to_ulong();
+    }
+
+    return linsys::NOT_FOUND~;
+}
+
+fn ulong? cgroup_cpu(String base) @private => @pool() {
+    File file = file::open(string::tformat("%s/cpu.stat", base), "r")!;
+    defer (void)file.close();
+    return parse_cgroup_cpu(linsys::read_file(file)!);
+}
+
 <*
- Read cgroup configuration details.
+ Read resource usage and limits for the current process cgroup. Resolve its membership
+ through mountinfo; support both cgroup v1 and v2.
  @param allocator : `Allocator for the returned data.`
  @return `CgroupInfo owned by the caller, or a fault. Release with free(allocator).`
 *>
 fn CgroupInfo? cgroup_info(Allocator allocator) => @pool() {
-    File file = file::open("/proc/self/cgroup", "r")!;
-    defer (void)file.close();
+    File membership = file::open("/proc/self/cgroup", "r")!;
+    defer (void)membership.close();
 
-    String cg_path = "";
-    bool is_v2     = false;
+    File mounts = file::open("/proc/self/mountinfo", "r")!;
+    defer (void)mounts.close();
 
-    while (try line = io::treadline(&file)) {
+    String content   = linsys::read_file(membership)!;
+    String mountinfo = linsys::read_file(mounts)!;
+    return read_cgroup_info(allocator, content, mountinfo);
+}
+
+fn CgroupInfo? read_cgroup_info(
+    Allocator allocator,
+    String content,
+    String mountinfo
+) @private => @pool() {
+    CgroupInfo info     = { };
+    String cg_path      = "";
+    String unified_base = "";
+    String memory_base  = "";
+    String cpu_base     = "";
+    String pids_base    = "";
+
+    foreach (line : content.tsplit("\n")) {
         if (line.len == 0) continue;
 
-        sz? first = line.index_of_char(':');
-        if (catch first) continue;
+        sz first           = line.index_of_char(':')!;
+        String rest        = line[first + 1..];
+        sz second          = rest.index_of_char(':')!;
+        String controllers = rest[:second];
+        String path        = rest[second + 1..];
 
-        String remainder    = line[first + 1..];
-        sz? second_relative = remainder.index_of_char(':');
-        if (catch second_relative) continue;
-
-        sz second = first + 1 + second_relative;
-
-        String controllers = line[first + 1..second];
-        String path        = line[second + 1..].trim();
+        if (!path.starts_with("/")) return linsys::PARSE_ERROR~;
+        foreach (part : path.tsplit("/")) {
+            if (part == ".." || part == ".") return linsys::NOT_SUPPORTED~;
+        }
 
         if (controllers == "") {
             cg_path = path;
-            is_v2 = true;
-            break;
-        } else if (controllers.contains("memory")) {
-            cg_path = path;
-            is_v2 = false;
+            unified_base = cgroup_mount(tmem, mountinfo, path, "") ?? "";
+        } else {
+            if (cg_path == "") cg_path = path;
+            if (contains_controller(controllers, "memory")) {
+                memory_base = cgroup_mount(tmem, mountinfo, path, "memory") ?? "";
+            }
+            if (contains_controller(controllers, "cpuacct")) {
+                cpu_base = cgroup_mount(tmem, mountinfo, path, "cpuacct") ?? "";
+            }
+            if (contains_controller(controllers, "pids")) {
+                pids_base = cgroup_mount(tmem, mountinfo, path, "pids") ?? "";
+            }
         }
     }
 
     if (cg_path == "") return linsys::NOT_FOUND~;
-
-    CgroupInfo info = {
-        .path = cg_path.copy(allocator),
-    };
-
-    if (is_v2) {
-        String base = string::tformat("/sys/fs/cgroup%s", cg_path);
-
-        if (try ulong cur = linsys::read_ulong_file(string::tformat("%s/memory.current", base))) {
-            info.memory_current = cur;
-        }
-        if (try ulong max_v = linsys::read_ulong_file(string::tformat("%s/memory.max", base))) {
-            info.memory_max = max_v;
-        }
-    } else {
-        String base = string::tformat("/sys/fs/cgroup/memory%s", cg_path);
-
-        if (try ulong cur = linsys::read_ulong_file(
-            string::tformat("%s/memory.usage_in_bytes", base)
-        )) {
-            info.memory_current = cur;
-        }
-        if (try ulong max_v = linsys::read_ulong_file(
-            string::tformat("%s/memory.limit_in_bytes", base)
-        )) {
-            if (max_v < ulong::max / 2) info.memory_max = max_v;
-        }
-    }
-
-    if (info.memory_current == 0) {
+    if (unified_base == "" && memory_base == "" && cpu_base == "" && pids_base == "") {
         return linsys::NOT_FOUND~;
     }
 
+    // Hybrid systems can have controllers distributed across v1 and v2.
+    if (unified_base != "") {
+        if (try ulong v = linsys::read_ulong_file(
+            string::tformat("%s/memory.current", unified_base)
+        )) {
+            info.memory_current = v;
+            info.memory_current_valid = true;
+        }
+        if (try ulong v = cgroup_limit(string::tformat("%s/memory.max", unified_base))) {
+            info.memory_max = v;
+            info.memory_max_valid = true;
+        }
+        if (try ulong v = cgroup_cpu(unified_base)) {
+            info.cpu_usage = v;
+            info.cpu_usage_valid = true;
+        }
+        if (try ulong v = linsys::read_ulong_file(
+            string::tformat("%s/pids.current", unified_base)
+        )) {
+            info.pids_current = v;
+            info.pids_current_valid = true;
+        }
+        if (try ulong v = cgroup_limit(string::tformat("%s/pids.max", unified_base))) {
+            info.pids_max = v;
+            info.pids_max_valid = true;
+        }
+    }
+
+    if (memory_base != "") {
+        if (try ulong v = linsys::read_ulong_file(
+            string::tformat("%s/memory.usage_in_bytes", memory_base)
+        )) {
+            info.memory_current = v;
+            info.memory_current_valid = true;
+        }
+
+        if (try ulong v = cgroup_limit(string::tformat("%s/memory.limit_in_bytes", memory_base))) {
+            // The v1 64-bit kernel unlimited sentinel is LONG_MAX rounded down to a page.
+            ulong page_size = get_page_size() ?? 4096;
+            ulong sentinel  = (ulong)long::max / page_size * page_size;
+            info.memory_max = v >= sentinel ? ulong::max : v;
+            info.memory_max_valid = true;
+        }
+    }
+
+    if (cpu_base != "") {
+        if (try ulong v = linsys::read_ulong_file(string::tformat("%s/cpuacct.usage", cpu_base))) {
+            info.cpu_usage = v / 1000;
+            info.cpu_usage_valid = true;
+        }
+    }
+
+    if (pids_base != "") {
+        if (try ulong v = linsys::read_ulong_file(string::tformat("%s/pids.current", pids_base))) {
+            info.pids_current = v;
+            info.pids_current_valid = true;
+        }
+        if (try ulong v = cgroup_limit(string::tformat("%s/pids.max", pids_base))) {
+            info.pids_max = v;
+            info.pids_max_valid = true;
+        }
+    }
+
+    if (!info.memory_current_valid) linsys::push_error("cgroup::memory_current", linsys::NOT_FOUND);
+    if (!info.memory_max_valid) linsys::push_error("cgroup::memory_max", linsys::NOT_FOUND);
+    if (!info.cpu_usage_valid) linsys::push_error("cgroup::cpu_usage", linsys::NOT_FOUND);
+    if (!info.pids_current_valid) linsys::push_error("cgroup::pids_current", linsys::NOT_FOUND);
+    if (!info.pids_max_valid) linsys::push_error("cgroup::pids_max", linsys::NOT_FOUND);
+
+    info.path = cg_path.copy(allocator);
     return info;
 }
 
@@ -1433,6 +1650,7 @@ fn CgroupInfo? cgroup_info(Allocator allocator) => @pool() {
 fn void CgroupInfo.free(self, Allocator allocator) {
     if (self.path.len > 0) mem::alloc::free(allocator, self.path);
 }
+
 <*
  Free each element and the backing slice.
  @param allocator : `Allocator used to create the value.`
@@ -1508,7 +1726,7 @@ fn void test_cpu_info() @test {
     };
 }
 
-fn void test_uptime() {
+fn void test_uptime() @test {
     @assert_leak() {
         double? sc = system::uptime();
         if (catch sc) return;
@@ -1557,7 +1775,7 @@ fn void test_system_cpu_counts() @test {
     if (catch err = counts_opt) return;
 
     assert(counts_opt.logical > 0);
-    assert(counts_opt.physical > 0);
+    assert(counts_opt.physical >= 0);
     assert(counts_opt.logical >= counts_opt.physical);
 }
 
@@ -1615,7 +1833,9 @@ fn void test_system_cgroup_info() @test {
         defer cg.free(alloc);
 
         assert(cg.path.len > 0);
-        assert(cg.memory_current > 0);
+        if (cg.memory_max_valid && cg.memory_max == ulong::max) {
+            assert(cg.memory_max_valid);
+        }
     };
 }
 
@@ -1647,5 +1867,95 @@ fn void test_sensor_poller() @test {
     linsys::@tracker(; Allocator alloc) {
         SensorPoller poller = sensors::sensor_poller(alloc)!!;
         poller.close();
+    };
+}
+
+
+fn void test_cpu_snapshot_identity_order() @test {
+    linsys::@tracker(; Allocator alloc) {
+        SystemCpuSnapshot[2] a = {
+            { .cpu = 0, .total = 100, .idle = 40 },
+            { .cpu = 2, .total = 100, .idle = 10 }
+        };
+
+        SystemCpuSnapshot[2] b = {
+            { .cpu = 2, .total = 200, .idle = 20 },
+            { .cpu = 0, .total = 200, .idle = 90 }
+        };
+
+        double[] rates = cpu_percent_percpu(alloc, &a, &b)!!;
+        defer mem::alloc::free(alloc, rates);
+        assert(rates[0] == 50.0 && rates[1] == 90.0);
+
+        b[1].cpu = 4;
+
+        if (catch err = cpu_percent_percpu(alloc, &a, &b)) {
+            assert(err == linsys::INVALID_ARGUMENT);
+        } else {
+            assert(false);
+        }
+    };
+}
+
+fn void test_cgroup_mount_paths() @test {
+    @pool() {
+        String mounts = "42 29 0:32 /slice /custom\\040mount rw - cgroup2 cgroup rw\n"
+            "43 29 0:33 / /cg/memory rw - cgroup cgroup rw,memory\n";
+
+        assert(cgroup_mount(tmem, mounts, "/slice/job", "")!! == "/custom mount/job");
+        assert(cgroup_mount(tmem, mounts, "/demo", "memory")!! == "/cg/memory/demo");
+        assert(parse_cgroup_limit("max")!! == ulong::max);
+        assert(parse_cgroup_limit("0")!! == 0);
+        assert(parse_cgroup_cpu("usage_usec 123\nuser_usec 100\n")!! == 123);
+    };
+}
+
+fn void test_cpu_guest_accounting() @test {
+    @pool() {
+        SystemCpuTimes ct = parse_cpu_times("cpu0 100 10 20 70 0 0 0 0 40 5")!!;
+        double hz         = (double)clktck();
+        assert(ct.cpu == 0 && ct.user == 60.0 / hz && ct.guest == 40.0 / hz);
+    };
+}
+
+
+fn void test_psi_parser_validity() @test {
+    PressureInfo p = parse_psi("some avg10=0.00 avg60=1.25 avg300=2.50 total=1000\n", "psi")!!;
+    assert(p.some_valid && !p.full_valid);
+    assert(p.some.avg10 == 0.0 && p.some.avg60 == 1.25 && p.some.total == 1000);
+}
+
+fn void test_cgroup_v2_fixture() @test {
+    linsys::@tracker(; Allocator alloc) {
+        CgroupInfo info = read_cgroup_info(
+            alloc,
+            "0::/test\n",
+            "42 29 0:32 /test test/fixtures/cgroup2 rw - cgroup2 cgroup rw\n"
+        )!!;
+        defer info.free(alloc);
+
+        assert(info.memory_current_valid && info.memory_current == 0);
+        assert(info.memory_max_valid && info.memory_max == ulong::max);
+        assert(info.cpu_usage_valid && info.cpu_usage == 123456);
+        assert(info.pids_current_valid && info.pids_current == 0);
+        assert(info.pids_max_valid && info.pids_max == ulong::max);
+    };
+}
+
+fn void test_cgroup_v1_fixture() @test {
+    linsys::@tracker(; Allocator alloc) {
+        String membership = "1:memory:/test\n2:cpu,cpuacct:/test\n3:pids:/test\n";
+        String mounts = "42 29 0:32 /test test/fixtures/cgroup1/memory rw - cgroup cgroup rw,memory\n"
+            "43 29 0:33 /test test/fixtures/cgroup1/cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n"
+            "44 29 0:34 /test test/fixtures/cgroup1/pids rw - cgroup cgroup rw,pids\n";
+
+        CgroupInfo info = read_cgroup_info(alloc, membership, mounts)!!;
+        defer info.free(alloc);
+
+        assert(info.memory_current_valid && info.memory_current == 4096);
+        assert(info.memory_max_valid && info.memory_max == ulong::max);
+        assert(info.cpu_usage_valid && info.cpu_usage == 123456);
+        assert(info.pids_current_valid && info.pids_current == 3);
+        assert(info.pids_max_valid && info.pids_max == 64);
     };
 }

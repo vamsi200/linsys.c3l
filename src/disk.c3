@@ -78,6 +78,8 @@ fn void HumanDiskUsage.free(self, Allocator allocator) => linsys::free_fields(se
 
 <*
  Cumulative block device operations, bytes transferred and time spent in milliseconds.
+ major and minor identify the device, in_flight is an instantaneous request count.
+ Check discard_valid and flush_valid before reading optional counters.
 *>
 struct DiskIoCounters {
     String name;
@@ -95,6 +97,9 @@ struct DiskIoCounters {
     ulong busy_time;
 
     ulong weighted_io_time;
+    ulong in_flight;
+    uint major;
+    uint minor;
 
     ulong discard_count;
     ulong discard_merged_count;
@@ -103,6 +108,8 @@ struct DiskIoCounters {
 
     ulong flush_count;
     ulong flush_time;
+    bool discard_valid;
+    bool flush_valid;
 }
 
 struct Statvfs {
@@ -118,35 +125,6 @@ struct Statvfs {
 }
 
 extern fn int _statvfs(ZString path, Statvfs* buf) @private;
-
-fn String unescape_mount_field(Allocator allocator, String input) @private {
-    char[] output = mem::alloc::alloc_array(allocator, char, input.len);
-
-    usz i = 0;
-    usz j = 0;
-
-    while (i < input.len) {
-        if (input[i] == '\\' && i + 3 < input.len) {
-            char a = input[i + 1];
-            char b = input[i + 2];
-            char c = input[i + 3];
-
-            if (a >= '0' && a <= '7' && b >= '0' && b <= '7' && c >= '0' && c <= '7') {
-                output[j++] = (char)(((a - '0') << 6) | ((b - '0') << 3) | (c - '0'));
-
-                i += 4;
-                continue;
-            }
-        }
-
-        output[j++] = input[i++];
-    }
-
-    String result = ((String)output[:j]).copy(allocator);
-    mem::alloc::free(allocator, output);
-
-    return result;
-}
 
 fn bool is_pseudo_filesystem(String fs) @private {
     switch (fs) {
@@ -168,8 +146,6 @@ fn bool is_pseudo_filesystem(String fs) @private {
         case "autofs":
         case "rpc_pipefs":
         case "binfmt_misc":
-        case "overlay":
-        case "squashfs":
         case "tmpfs":
         case "efivarfs":
         case "devfs":
@@ -220,7 +196,7 @@ fn DiskPartition[]? partitions(Allocator allocator, bool all = true) => @pool() 
             continue;
         }
 
-        String mountpoint = unescape_mount_field(tmem, fields[1]);
+        String mountpoint = linsys::unescape_mount_field(tmem, fields[1]);
 
         Statvfs svfs  = { };
         ulong maxfile = 0;
@@ -229,14 +205,16 @@ fn DiskPartition[]? partitions(Allocator allocator, bool all = true) => @pool() 
 
         parts.push(
             {
-                .device = unescape_mount_field(allocator, fields[0]),
-                .mountpoint = unescape_mount_field(allocator, fields[1]),
-                .filesystem = unescape_mount_field(allocator, fields[2]),
-                .options = unescape_mount_field(allocator, fields[3]),
+                .device = linsys::unescape_mount_field(allocator, fields[0]),
+                .mountpoint = linsys::unescape_mount_field(allocator, fields[1]),
+                .filesystem = linsys::unescape_mount_field(allocator, fields[2]),
+                .options = linsys::unescape_mount_field(allocator, fields[3]),
                 .maxfile = maxfile,
             }
         );
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     DiskPartition[] output = parts.to_array(allocator);
     transferred = true;
@@ -264,14 +242,19 @@ fn void DiskPartition.free(self, Allocator allocator) => linsys::free_fields(sel
 *>
 fn DiskUsage? usage(String path) => @pool() {
     Statvfs svfs = { };
-
     if (_statvfs(path.zstr_tcopy(), &svfs) != 0) return linsys::IO_ERROR~;
+    return usage_from_statvfs(svfs);
+}
 
+fn DiskUsage? usage_from_statvfs(Statvfs svfs) @private {
     ulong block_size = svfs.fragment_size;
 
-    ulong total = svfs.blocks * block_size;
-    ulong free  = svfs.blocks_available * block_size;
-    ulong used  = (svfs.blocks - svfs.blocks_free) * block_size;
+    if (block_size == 0 || svfs.blocks_free > svfs.blocks
+        || svfs.blocks_available > svfs.blocks_free) return linsys::PARSE_ERROR~;
+
+    ulong total = linsys::checked_mul(svfs.blocks, block_size)!;
+    ulong free  = linsys::checked_mul(svfs.blocks_available, block_size)!;
+    ulong used  = linsys::checked_mul(svfs.blocks - svfs.blocks_free, block_size)!;
 
     double usable = (double)used + (double)free;
 
@@ -286,7 +269,10 @@ fn DiskUsage? usage(String path) => @pool() {
 const int DISKSTATS_MIN_FIELDS = 14; // kernel 2.6+
 
 fn DiskIoCounters? parse_line(Allocator allocator, String[] fields) @private {
-    if (fields.len < DISKSTATS_MIN_FIELDS) return linsys::NOT_FOUND~;
+    if (fields.len < DISKSTATS_MIN_FIELDS) return linsys::PARSE_ERROR~;
+    uint major      = fields[0].to_uint()!;
+    uint minor      = fields[1].to_uint()!;
+    ulong in_flight = fields[11].to_ulong()!;
 
     ulong rc  = 0;
     ulong rmc = 0;
@@ -306,97 +292,70 @@ fn DiskIoCounters? parse_line(Allocator allocator, String[] fields) @private {
     ulong flush_count     = 0;
     ulong flush_time      = 0;
 
-    linsys::@try_field(rc, fields[3].to_ulong(), "diskiocounters::read_count", 0);
-    linsys::@try_field(rmc, fields[4].to_ulong(), "diskiocounters::read_merged_count", 0);
-    linsys::@try_field(rb, fields[5].to_ulong(), "diskiocounters::read_sectors", 0);
-    linsys::@try_field(rt, fields[6].to_ulong(), "diskiocounters::read_time", 0);
-
-    linsys::@try_field(wc, fields[7].to_ulong(), "diskiocounters::write_count", 0);
-    linsys::@try_field(wmc, fields[8].to_ulong(), "diskiocounters::write_merged_count", 0);
-    linsys::@try_field(wb, fields[9].to_ulong(), "diskiocounters::write_sectors", 0);
-    linsys::@try_field(wt, fields[10].to_ulong(), "diskiocounters::write_time", 0);
-
-    linsys::@try_field(bt, fields[12].to_ulong(), "diskiocounters::busy_time", 0);
-    linsys::@try_field(weighted, fields[13].to_ulong(), "diskiocounters::weighted_io_time", 0);
+    rc = fields[3].to_ulong()!;
+    rmc = fields[4].to_ulong()!;
+    rb = fields[5].to_ulong()!;
+    rt = fields[6].to_ulong()!;
+    wc = fields[7].to_ulong()!;
+    wmc = fields[8].to_ulong()!;
+    wb = fields[9].to_ulong()!;
+    wt = fields[10].to_ulong()!;
+    bt = fields[12].to_ulong()!;
+    weighted = fields[13].to_ulong()!;
 
     if (fields.len >= 18) {
-        linsys::@try_field(
-            discard_count,
-            fields[14].to_ulong(),
-            "diskiocounters::discard_count",
-            0
-        );
-        linsys::@try_field(
-            discard_merged,
-            fields[15].to_ulong(),
-            "diskiocounters::discard_merged_count",
-            0
-        );
-        linsys::@try_field(
-            discard_sectors,
-            fields[16].to_ulong(),
-            "diskiocounters::discard_sectors",
-            0
-        );
-        linsys::@try_field(discard_time, fields[17].to_ulong(), "diskiocounters::discard_time", 0);
+        discard_count = fields[14].to_ulong()!;
+        discard_merged = fields[15].to_ulong()!;
+        discard_sectors = fields[16].to_ulong()!;
+        discard_time = fields[17].to_ulong()!;
     }
 
     if (fields.len >= 20) {
-        linsys::@try_field(flush_count, fields[18].to_ulong(), "diskiocounters::flush_count", 0);
-        linsys::@try_field(flush_time, fields[19].to_ulong(), "diskiocounters::flush_time", 0);
+        flush_count = fields[18].to_ulong()!;
+        flush_time = fields[19].to_ulong()!;
     }
 
-    if (rb > ulong::max / 512) {
-        linsys::push_error("diskiocounters::read_bytes", linsys::PARSE_ERROR);
-        rb = 0;
-    }
-
-    if (wb > ulong::max / 512) {
-        linsys::push_error("diskiocounters::write_bytes", linsys::PARSE_ERROR);
-        wb = 0;
-    }
-
-    if (discard_sectors > ulong::max / 512) {
-        linsys::push_error("diskiocounters::discard_bytes", linsys::PARSE_ERROR);
-        discard_sectors = 0;
-    }
+    ulong read_bytes    = linsys::checked_mul(rb, 512)!;
+    ulong write_bytes   = linsys::checked_mul(wb, 512)!;
+    ulong discard_bytes = linsys::checked_mul(discard_sectors, 512)!;
 
     return {
         .name = fields[2].copy(allocator),
+        .major = major,
+        .minor = minor,
+        .in_flight = in_flight,
         .read_count = rc,
         .read_merged_count = rmc,
-        .read_bytes = rb * 512,
+        .read_bytes = read_bytes,
         .read_time = rt,
         .write_count = wc,
         .write_merged_count = wmc,
-        .write_bytes = wb * 512,
+        .write_bytes = write_bytes,
         .write_time = wt,
         .busy_time = bt,
         .weighted_io_time = weighted,
         .discard_count = discard_count,
         .discard_merged_count = discard_merged,
-        .discard_bytes = discard_sectors * 512,
+        .discard_bytes = discard_bytes,
         .discard_time = discard_time,
         .flush_count = flush_count,
         .flush_time = flush_time,
+        .discard_valid = fields.len >= 18,
+        .flush_valid = fields.len >= 20,
     };
 }
 
 fn bool is_physical_disk(String name) @private => @pool() {
-    if (name.starts_with("loop") || name.starts_with("ram")) return false;
-    String part_path = string::tformat("/sys/class/block/%s/partition", name);
-
-    File? opt_file = file::open(part_path, "r");
-    if (catch err = opt_file) {
-        return true;
-    } else {
-        (void)opt_file.close();
-        return false;
-    }
+    // Physical devices have a hardware device link, stacked/virtual devices do not.
+    String base      = string::tformat("/sys/class/block/%s", name);
+    String partition = string::tformat("%s/partition", base);
+    String device    = string::tformat("%s/device", base);
+    return !file::exists(partition) && file::is_dir(device);
 }
 
 <*
- Read cumulative device counters. Set physical_only to filter devices.
+ Read cumulative device counters. Set physical_only to select whole hardware-backed
+ devices when sysfs is accessible.
  @param allocator : `Allocator for the returned data.`
  @param physical_only : `Filter out nonphysical devices when true.`
  @return `DiskIoCounters records owned by the caller, or a fault. Release with free(allocator).`
@@ -436,6 +395,8 @@ fn DiskIoCounters[]? io_counters(Allocator allocator, bool physical_only = false
             linsys::push_error("diskiocounters::line", linsys::PARSE_ERROR);
         }
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
 
     DiskIoCounters[] output = disks.to_array(allocator);
     transferred = true;
@@ -479,6 +440,9 @@ fn DiskIoCounters? io_counters_perdisk(
         if (fields[2] != device) continue;
         return parse_line(allocator, fields);
     }
+
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
+
     return linsys::NOT_FOUND~;
 }
 
@@ -563,6 +527,8 @@ macro void? DiskIoPoller.@poll(&self; @body(dio)) => @pool() {
         }
     }
 
+    if (libc::ferror(self.file.file) != 0) return linsys::IO_ERROR~;
+
     List{DiskIoCounters} previous = self.list;
     self.list = next;
     transferred = true;
@@ -613,6 +579,8 @@ macro void? DiskIoPoller.@poll_perdisk(&self, String device; @body(dio)) => @poo
         return;
     }
 
+    if (libc::ferror(self.file.file) != 0) return linsys::IO_ERROR~;
+
     return linsys::NOT_FOUND~;
 }
 
@@ -629,9 +597,14 @@ struct DiskIoRates {
     double avg_write_latency_ms;
 }
 
+fn bool same_disk(DiskIoCounters a, DiskIoCounters b) @private {
+    return a.name == b.name && a.major == b.major && a.minor == b.minor;
+}
+
 <*
- Compute bytes per second, operations per second and utilization. A nonpositive interval
- produces zero rates.
+ Compute bytes per second, operations per second and utilization. Invalid intervals and
+ mismatched devices produce zero rates. Counter resets leave affected rates zero and
+ record field errors.
  @param previous : `Earlier counter reading.`
  @param current : `Later reading from the same source.`
  @param elapsed_seconds : `Time between readings in seconds.`
@@ -640,103 +613,81 @@ struct DiskIoRates {
 fn DiskIoRates io_rates(DiskIoCounters previous, DiskIoCounters current, double elapsed_seconds) {
     DiskIoRates rates = { };
 
-    if (elapsed_seconds <= 0) return rates;
-
-    ulong read_bytes  = 0;
-    ulong write_bytes = 0;
-    ulong reads       = 0;
-    ulong writes      = 0;
-    ulong busy_ms     = 0;
-    ulong read_ms     = 0;
-    ulong write_ms    = 0;
-
-    if (previous.read_bytes && current.read_bytes) {
-        linsys::@try_field(
-            read_bytes,
-            system::counter_delta(previous.read_bytes, current.read_bytes),
-            "diskrates::read_bytes",
-            0
-        );
-        rates.read_bytes_per_sec = (double)read_bytes / elapsed_seconds;
+    if (!linsys::valid_interval(elapsed_seconds) || !same_disk(previous, current)) {
+        linsys::push_error("diskrates::sample", linsys::INVALID_ARGUMENT);
+        return rates;
     }
 
-    if (previous.write_bytes && current.write_bytes) {
-        linsys::@try_field(
-            write_bytes,
-            system::counter_delta(previous.write_bytes, current.write_bytes),
-            "diskrates::write_bytes",
-            0
-        );
-        rates.write_bytes_per_sec = (double)write_bytes / elapsed_seconds;
-    }
+    ulong read_bytes, write_bytes, reads, writes, busy_ms, read_ms, write_ms;
 
-    if (previous.read_count && current.read_count) {
-        linsys::@try_field(
-            reads,
-            system::counter_delta(previous.read_count, current.read_count),
-            "diskrates::read_count",
-            0
-        );
-        rates.read_iops = (double)reads / elapsed_seconds;
-    }
+    linsys::@try_field(
+        read_bytes,
+        system::counter_delta(previous.read_bytes, current.read_bytes),
+        "diskrates::read_bytes",
+        0
+    );
+    linsys::@try_field(
+        write_bytes,
+        system::counter_delta(previous.write_bytes, current.write_bytes),
+        "diskrates::write_bytes",
+        0
+    );
+    linsys::@try_field(
+        reads,
+        system::counter_delta(previous.read_count, current.read_count),
+        "diskrates::read_count",
+        0
+    );
+    linsys::@try_field(
+        writes,
+        system::counter_delta(previous.write_count, current.write_count),
+        "diskrates::write_count",
+        0
+    );
+    linsys::@try_field(
+        busy_ms,
+        system::counter_delta(previous.busy_time, current.busy_time),
+        "diskrates::busy_time",
+        0
+    );
+    linsys::@try_field(
+        read_ms,
+        system::counter_delta(previous.read_time, current.read_time),
+        "diskrates::read_time",
+        0
+    );
+    linsys::@try_field(
+        write_ms,
+        system::counter_delta(previous.write_time, current.write_time),
+        "diskrates::write_time",
+        0
+    );
 
-    if (previous.write_count && current.write_count) {
-        linsys::@try_field(
-            writes,
-            system::counter_delta(previous.write_count, current.write_count),
-            "diskrates::write_count",
-            0
-        );
-        rates.write_iops = (double)writes / elapsed_seconds;
-    }
-
-    if (previous.busy_time && current.busy_time) {
-        linsys::@try_field(
-            busy_ms,
-            system::counter_delta(previous.busy_time, current.busy_time),
-            "diskrates::busy_time",
-            0
-        );
-
-        rates.utilization_percent = (double)busy_ms / (elapsed_seconds * 1000.0) * 100.0;
-    }
-
-    if (previous.read_time && current.read_time && previous.read_count && current.read_count) {
-        linsys::@try_field(
-            read_ms,
-            system::counter_delta(previous.read_time, current.read_time),
-            "diskrates::read_time",
-            0
-        );
-
-        if (reads > 0) rates.avg_read_latency_ms = (double)read_ms / (double)reads;
-    }
-
-    if (previous.write_time && current.write_time && previous.write_count && current.write_count) {
-        linsys::@try_field(
-            write_ms,
-            system::counter_delta(previous.write_time, current.write_time),
-            "diskrates::write_time",
-            0
-        );
-
-        if (writes > 0) rates.avg_write_latency_ms = (double)write_ms / (double)writes;
-    }
+    rates.read_bytes_per_sec = (double)read_bytes / elapsed_seconds;
+    rates.write_bytes_per_sec = (double)write_bytes / elapsed_seconds;
+    rates.read_iops = (double)reads / elapsed_seconds;
+    rates.write_iops = (double)writes / elapsed_seconds;
+    rates.utilization_percent = math::min((double)busy_ms / elapsed_seconds / 10.0, 100.0);
+    rates.avg_read_latency_ms = reads > 0 ? (double)read_ms / (double)reads : 0.0;
+    rates.avg_write_latency_ms = writes > 0 ? (double)write_ms / (double)writes : 0.0;
 
     return rates;
 }
 
 <*
- Compute busy percentage. Invalid intervals return INVALID_ARGUMENT and decreasing busy time
- returns PARSE_ERROR.
+ Compute busy percentage. Invalid intervals or mismatched devices return INVALID_ARGUMENT.
+ Decreasing busy time returns COUNTER_RESET.
  @param previous : `Earlier counter reading.`
  @param current : `Later reading from the same source.`
  @param elapsed_seconds : `Time between readings in seconds.`
  @return `Percentage of the interval spent busy, or a fault.`
 *>
 fn double? io_utilization(DiskIoCounters previous, DiskIoCounters current, double elapsed_seconds) {
-    if (elapsed_seconds <= 0.0) return linsys::INVALID_ARGUMENT~;
-    if (current.busy_time < previous.busy_time) return linsys::PARSE_ERROR~;
+    if (!linsys::valid_interval(elapsed_seconds) || !same_disk(previous, current)) {
+        return linsys::INVALID_ARGUMENT~;
+    }
+
+    if (current.busy_time < previous.busy_time) return linsys::COUNTER_RESET~;
 
     ulong busy_delta = current.busy_time - previous.busy_time;
     double percent   = (double)busy_delta / (elapsed_seconds * 1000.0) * 100.0;
@@ -753,13 +704,19 @@ struct DiskIoLatency {
 }
 
 <*
- Compute mean read and write latency in milliseconds.
+ Compute mean read and write latency in milliseconds. Mismatched devices and counter
+ resets are reported through field errors; affected deltas are zero.
  @param previous : `Earlier counter reading.`
  @param current : `Later reading from the same source.`
  @return `Mean read and write times in milliseconds.`
 *>
 fn DiskIoLatency io_latency(DiskIoCounters previous, DiskIoCounters current) {
     DiskIoLatency result = { };
+
+    if (!same_disk(previous, current)) {
+        linsys::push_error("disklatency::sample", linsys::INVALID_ARGUMENT);
+        return result;
+    }
 
     ulong reads      = 0;
     ulong writes     = 0;
@@ -932,7 +889,7 @@ fn DiskInodeUsage? inode_usage(String path) => @pool() {
     ulong total = svfs.files;
     ulong free  = svfs.files_available;
 
-    if (svfs.files_free > total) {
+    if (svfs.files_free > total || free > svfs.files_free) {
         return linsys::PARSE_ERROR~;
     }
 
@@ -1050,8 +1007,12 @@ fn void test_disk_parse_line_truncated() @test {
 
         DiskIoCounters? result = parse_line(alloc, fields);
 
-        if (catch result) return;
-        result.free(alloc);
+        if (catch err = result) {
+            assert(err == linsys::PARSE_ERROR);
+        } else {
+            result.free(alloc);
+            assert(false);
+        }
     };
 }
 
@@ -1065,10 +1026,12 @@ fn void test_disk_parse_line_overflow_values() @test {
         String[] fields = linsys::split_whitespace(overflow_line);
 
         DiskIoCounters? result = parse_line(alloc, fields);
-        if (catch result) return;
-
-        assert(result.read_bytes == 0);
-        result.free(alloc);
+        if (catch err = result) {
+            assert(err == linsys::PARSE_ERROR);
+        } else {
+            result.free(alloc);
+            assert(false);
+        }
     };
 }
 
@@ -1077,7 +1040,7 @@ fn void test_unescape_mount_field_edge_cases() @test {
         String raw = "/dev/mapper/vg0-root\\040test\\999\\0".copy(alloc);
         defer mem::alloc::free(alloc, raw);
 
-        String unescaped = unescape_mount_field(alloc, raw);
+        String unescaped = linsys::unescape_mount_field(alloc, raw);
         defer mem::alloc::free(alloc, unescaped);
 
         assert(unescaped.len > 0);
@@ -1090,7 +1053,7 @@ fn void test_disk_io_rates_zero_and_backwards_deltas() @test {
 
     DiskIoRates rates = io_rates(prev, curr, 1.0);
 
-    assert(rates.read_bytes_per_sec >= 0.0);
+    assert(rates.read_bytes_per_sec == 0.0 && rates.utilization_percent == 0.0);
 }
 
 fn void test_disk_io_utilization_edge_cases() @test {
@@ -1114,7 +1077,7 @@ fn void test_disk_io_utilization_edge_cases() @test {
     DiskIoCounters curr_reset = { .busy_time = 50 };
     double? reset_util        = io_utilization(prev, curr_reset, 1.0);
     if (catch err = reset_util) {
-        assert(err == linsys::PARSE_ERROR);
+        assert(err == linsys::COUNTER_RESET);
     } else {
         assert(false);
     }
@@ -1164,8 +1127,8 @@ fn void test_disk_inode_usage_root_fs() @test {
 }
 
 fn void test_disk_expanded_pseudo_filesystems() @test {
-    assert(is_pseudo_filesystem("overlay"));
-    assert(is_pseudo_filesystem("squashfs"));
+    assert(!is_pseudo_filesystem("overlay"));
+    assert(!is_pseudo_filesystem("squashfs"));
     assert(is_pseudo_filesystem("tmpfs"));
     assert(is_pseudo_filesystem("efivarfs"));
 
@@ -1223,4 +1186,49 @@ fn void test_disk_device_for_path_boundary() @test {
 
         assert(dev.len > 0);
     };
+}
+
+
+fn void test_disk_io_rates_from_zero() @test {
+    DiskIoCounters a = { .name = "sda", .major = 8 };
+    DiskIoCounters b = {
+        .name = "sda",
+        .major = 8,
+        .read_bytes = 1048576,
+        .read_count = 4,
+        .read_time = 20,
+        .write_bytes = 2048,
+        .write_count = 2,
+        .write_time = 10,
+        .busy_time = 250
+    };
+
+    DiskIoRates r = io_rates(a, b, 1.0);
+    assert(r.read_bytes_per_sec == 1048576.0 && r.write_bytes_per_sec == 2048.0);
+    assert(r.read_iops == 4.0 && r.write_iops == 2.0);
+    assert(r.avg_read_latency_ms == 5.0 && r.avg_write_latency_ms == 5.0);
+    assert(r.utilization_percent == 25.0);
+    b.minor = 1;
+    assert(io_rates(a, b, 1.0).read_bytes_per_sec == 0.0);
+}
+
+fn void test_disk_parse_stats_values() @test {
+    @pool() {
+        DiskIoCounters disk = parse_line(
+            tmem,
+            linsys::split_whitespace("8 1 sda1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17")
+        )!!;
+        assert(disk.major == 8 && disk.minor == 1 && disk.in_flight == 9);
+        assert(disk.read_bytes == 1536 && disk.write_bytes == 3584);
+        assert(disk.discard_valid && disk.flush_valid);
+        assert(disk.discard_bytes == 7168 && disk.flush_count == 16);
+    };
+}
+
+fn void test_disk_usage_reserved_blocks() @test {
+    DiskUsage d = usage_from_statvfs(
+        { .fragment_size = 4096, .blocks = 100, .blocks_free = 40, .blocks_available = 30 }
+    )!!;
+    assert(d.total == 409600 && d.used == 245760 && d.free == 122880);
+    assert(d.percent > 66.6 && d.percent < 66.7);
 }

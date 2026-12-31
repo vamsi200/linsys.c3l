@@ -2,14 +2,17 @@ module linsys::sensors;
 import linsys @public;
 import std::io;
 import std::collections::list;
+import std::math;
 
 <*
- Temperature reading and thresholds in degrees Celsius.
+ Temperature reading and thresholds in degrees Celsius. Check critical_valid before
+ interpreting the critical threshold.
 *>
 struct SensorTemperature {
     String name;
     double current;
     double critical;
+    bool critical_valid;
 }
 
 <*
@@ -21,7 +24,9 @@ struct SensorFan {
 }
 
 <*
- Battery charge, status, energy, power and estimated seconds remaining.
+ Battery charge, status, energy in Wh, power in W and estimated seconds remaining.
+ secs_left is -1 when no estimate is available. Check the validity flags before
+ interpreting optional fields.
 *>
 struct SensorBattery {
     String name;
@@ -32,6 +37,11 @@ struct SensorBattery {
     double power_now;
     long secs_left;
     bool power_plugged;
+    bool percent_valid;
+    bool energy_now_valid;
+    bool energy_full_valid;
+    bool power_now_valid;
+    bool power_plugged_valid;
 }
 
 <*
@@ -70,54 +80,70 @@ fn BatteryStatus battery_status(String s) @private {
     }
 }
 
+fn String? read_sensor_text(Allocator allocator, String path) @private => @pool() {
+    File file = file::open(path, "r")!;
+    defer (void)file.close();
+
+    return io::treadline(&file)!.trim().copy(allocator);
+}
+
+fn long? read_sensor_long(String path) @private => @pool() {
+    return read_sensor_text(tmem, path)!.to_long();
+}
+
+fn PathList? sensor_entries(Allocator allocator, String root) @private {
+    PathList? entries = io::path::ls(allocator, (Path)root);
+
+    if (catch err = entries) {
+        if (err == io::FILE_NOT_DIR || err == io::FILE_NOT_FOUND) {
+            PathList empty;
+            empty.init(allocator);
+            return empty;
+        }
+        return err~;
+    }
+    return entries;
+}
+
+fn String? channel_name(String file, String prefix, String suffix) @private {
+    if (!file.starts_with(prefix) || !file.ends_with(suffix)) return linsys::NOT_FOUND~;
+
+    String channel = file.strip_suffix(suffix);
+    if (channel.len <= prefix.len) return linsys::PARSE_ERROR~;
+
+    uint id = channel[prefix.len..].to_uint()!;
+    if (id == 0) return linsys::PARSE_ERROR~;
+    return channel;
+}
+
 fn void? parse_sensor_temperatures(
     Allocator allocator,
     SensorPath[] paths,
     List{SensorTemperature}* out
-) @private {
+) @private => @pool() {
     foreach (p : paths) {
-        File? maybe_file = file::open(p.input, "r");
-        if (catch maybe_file) {
-            linsys::push_error("sensor_temperature::input", linsys::IO_ERROR);
+        long? raw = read_sensor_long(p.input);
+        if (catch err = raw) {
+            linsys::push_error("sensor_temperature::input", err);
             continue;
         }
 
-        File f   = maybe_file;
-        long raw = 0;
+        SensorTemperature temp = {
+            .name = p.name.copy(allocator),
+            .current = (double)raw / 1000.0,
+        };
 
-        if (try String line = io::treadline(&f)) {
-            linsys::@try_field(raw, line.trim().to_long(), "sensor_temperature::value", 0);
+        if (try long crit = read_sensor_long(p.crit)) {
+            temp.critical = (double)crit / 1000.0;
+            temp.critical_valid = true;
         }
 
-        (void)f.close();
-
-        double critical = 0.0;
-
-        if (try File cf = file::open(p.crit, "r")) {
-            if (try String line = io::treadline(&cf)) {
-                long crit = 0;
-
-                linsys::@try_field(crit, line.trim().to_long(), "sensor_temperature::critical", 0);
-
-                critical = (double)crit / 1000.0;
-            }
-
-            (void)cf.close();
-        }
-
-        out.push(
-            {
-                .name = p.name.copy(allocator),
-                .current = (double)raw / 1000.0,
-                .critical = critical,
-            }
-        );
+        out.push(temp);
     }
 }
 
 fn SensorPath[]? get_sensor_paths(Allocator allocator) @private => @pool() {
-    Path path        = path::new(tmem, "/sys/class/hwmon")!;
-    PathList entries = io::path::ls(tmem, path)!;
+    PathList entries = sensor_entries(tmem, "/sys/class/hwmon")!;
 
     List{SensorPath} paths;
     paths.init(allocator);
@@ -148,20 +174,23 @@ fn SensorPath[]? get_sensor_paths(Allocator allocator) @private => @pool() {
             (void)nf.close();
         }
 
-        for (int i = 1; i <= 32; i++) {
-            String input = string::tformat("%s/temp%d_input", base, i);
+        foreach (attr : sensor_entries(tmem, base)!) {
+            String file     = attr.file_tbasename()!;
+            String? channel = channel_name(file, "temp", "_input");
+            if (catch channel) continue;
 
-            if (try File f = file::open(input, "r")) {
-                (void)f.close();
+            String label = read_sensor_text(
+                tmem,
+                string::tformat("%s/%s_label", base, channel)
+            ) ?? channel;
 
-                paths.push(
-                    {
-                        .input = input.copy(allocator),
-                        .crit = string::format(allocator, "%s/temp%d_crit", base, i),
-                        .name = string::format(allocator, "%s-temp%d", sensor_name, i),
-                    }
-                );
-            }
+            paths.push(
+                {
+                    .input = string::format(allocator, "%s/%s", base, file),
+                    .crit = string::format(allocator, "%s/%s_crit", base, channel),
+                    .name = string::format(allocator, "%s-%s", sensor_name, label),
+                }
+            );
         }
     }
 
@@ -248,11 +277,21 @@ fn SensorPoller? sensor_poller(Allocator allocator) {
 }
 
 <*
+ Refresh the temperature sensor inventory to account for hardware changes.
+ @return `Success or a fault if discovery fails.`
+*>
+fn void? SensorPoller.refresh(&self) {
+    SensorPath[] paths = get_sensor_paths(self.allocator)!;
+    self.paths.free(self.allocator);
+    self.paths = paths;
+}
+
+<*
  Pass SensorTemperature[] to the callback. Treat callback data as borrowed for the duration of
  the call.
  @return `Success or a fault if sampling fails.`
 *>
-macro void? SensorPoller.@poll(&self; @body(st)) {
+macro void? SensorPoller.@poll(&self; @body(st)) => @pool() {
     List{SensorTemperature} next;
     next.init(self.allocator);
 
@@ -267,6 +306,7 @@ macro void? SensorPoller.@poll(&self; @body(st)) {
         }
     }
 
+    self.refresh()!;
     parse_sensor_temperatures(self.allocator, self.paths, &next)!;
 
     List{SensorTemperature} previous = self.list;
@@ -301,8 +341,7 @@ struct FanPath @private {
 }
 
 fn FanPath[]? find_fan_paths(Allocator allocator) @private => @pool() {
-    Path path        = path::new(tmem, "/sys/class/hwmon")!;
-    PathList entries = io::path::ls(tmem, path)!;
+    PathList entries = sensor_entries(tmem, "/sys/class/hwmon")!;
 
     List{FanPath} paths;
     paths.init(allocator);
@@ -332,19 +371,22 @@ fn FanPath[]? find_fan_paths(Allocator allocator) @private => @pool() {
             (void)nf.close();
         }
 
-        for (int i = 1; i <= 32; i++) {
-            String input = string::tformat("%s/fan%d_input", base, i);
+        foreach (attr : sensor_entries(tmem, base)!) {
+            String file     = attr.file_tbasename()!;
+            String? channel = channel_name(file, "fan", "_input");
+            if (catch channel) continue;
 
-            if (try File f = file::open(input, "r")) {
-                (void)f.close();
+            String label = read_sensor_text(
+                tmem,
+                string::tformat("%s/%s_label", base, channel)
+            ) ?? channel;
 
-                paths.push(
-                    {
-                        .input = input.copy(allocator),
-                        .name = string::format(allocator, "%s-fan%d", sensor_name, i),
-                    }
-                );
-            }
+            paths.push(
+                {
+                    .input = string::format(allocator, "%s/%s", base, file),
+                    .name = string::format(allocator, "%s-%s", sensor_name, label),
+                }
+            );
         }
     }
 
@@ -467,10 +509,20 @@ fn void FanPoller.close(&self) {
 
 
 <*
+ Refresh the fan inventory to account for hardware changes.
+ @return `Success or a fault if discovery fails.`
+*>
+fn void? FanPoller.refresh(&self) {
+    FanPath[] paths = find_fan_paths(self.allocator)!;
+    self.paths.free(self.allocator);
+    self.paths = paths;
+}
+
+<*
  Pass SensorFan[] to the callback. Treat callback data as borrowed for the duration of the call.
  @return `Success or a fault if sampling fails.`
 *>
-macro void? FanPoller.@poll(&self; @body(fp)) {
+macro void? FanPoller.@poll(&self; @body(fp)) => @pool() {
     List{SensorFan} next;
     next.init(self.allocator);
 
@@ -482,6 +534,7 @@ macro void? FanPoller.@poll(&self; @body(fp)) {
         }
     }
 
+    self.refresh()!;
     parse_sensor_fans(self.allocator, self.paths, &next, true)!;
 
     List{SensorFan} previous = self.list;
@@ -500,141 +553,54 @@ macro void? FanPoller.@poll(&self; @body(fp)) {
  @return `SensorBattery records owned by the caller, or a fault. Release with free(allocator).`
 *>
 fn SensorBattery[]? batteries(Allocator allocator) => @pool() {
-    Path path        = path::new(tmem, "/sys/class/power_supply")!;
-    PathList entries = io::path::ls(tmem, path)!;
+    return batteries_from(allocator, "/sys/class/power_supply");
+}
+
+fn SensorBattery[]? batteries_from(Allocator allocator, String root) @private => @pool() {
+    PathList entries = sensor_entries(tmem, root)!;
 
     List{SensorBattery} bats;
     bats.init(allocator);
-
     bool transferred = false;
 
     defer {
-        if (!transferred) {
-            foreach (bat : bats) {
-                bat.free(allocator);
+        if (!transferred) foreach (bat : bats) bat.free(allocator);
+        bats.free();
+    }
+
+    bool plugged       = false;
+    bool plugged_valid = false;
+
+    foreach (entry : entries) {
+        String base = string::tformat("%s/%s", root, entry.file_tbasename()!);
+        String type = read_sensor_text(tmem, string::tformat("%s/type", base)) ?? "";
+        if (type == "" || type == "Battery") continue;
+
+        if (try ulong online = linsys::read_ulong_file(string::tformat("%s/online", base))) {
+            if (online <= 1) {
+                plugged_valid = true;
+                plugged |= online == 1;
             }
         }
-        bats.free();
     }
 
     foreach (entry : entries) {
         String name = entry.file_tbasename()!;
-        String base = string::tformat("/sys/class/power_supply/%s", name);
-
-        String type_path = string::tformat("%s/type", base);
-
-        File? maybe_type = file::open(type_path, "r");
-        if (catch maybe_type) continue;
-
-        File tf     = maybe_type;
-        String type = "";
-
-        if (try String line = io::treadline(&tf)) {
-            type = line.trim();
-        }
-
-        (void)tf.close();
-
+        String base = string::tformat("%s/%s", root, name);
+        String type = read_sensor_text(tmem, string::tformat("%s/type", base)) ?? "";
         if (type != "Battery") continue;
-
-        SensorBattery bat = {
-            .name = name.copy(allocator),
-        };
-
-        String status_path = string::tformat("%s/status", base);
-
-        if (try File sf = file::open(status_path, "r")) {
-            if (try String line = io::treadline(&sf)) {
-                bat.status = battery_status(line);
-            }
-            (void)sf.close();
+        if (try ulong present = linsys::read_ulong_file(string::tformat("%s/present", base))) {
+            if (present == 0) continue;
         }
 
-        ulong capacity = 0;
+        SensorBattery bat = battery_info(base);
+        bat.name = name.copy(allocator);
+        bat.power_plugged = plugged;
+        bat.power_plugged_valid = plugged_valid;
 
-        linsys::@try_field(
-            capacity,
-            linsys::read_ulong_file(string::tformat("%s/capacity", base)),
-            "sensor_battery::capacity",
-            0
-        );
-
-        bat.percent = (double)capacity;
-
-        ulong energy_now  = 0;
-        ulong energy_full = 0;
-        ulong power_now   = 0;
-
-        linsys::@try_field(
-            energy_now,
-            linsys::read_ulong_file(string::tformat("%s/energy_now", base)),
-            "sensor_battery::energy_now",
-            0
-        );
-
-        linsys::@try_field(
-            energy_full,
-            linsys::read_ulong_file(string::tformat("%s/energy_full", base)),
-            "sensor_battery::energy_full",
-            0
-        );
-
-        linsys::@try_field(
-            power_now,
-            linsys::read_ulong_file(string::tformat("%s/power_now", base)),
-            "sensor_battery::power_now",
-            0
-        );
-
-        bat.energy_now = (double)energy_now / 1000000.0;
-        bat.energy_full = (double)energy_full / 1000000.0;
-        bat.power_now = (double)power_now / 1000000.0;
-
-        bat.power_plugged = (bat.status == BatteryStatus.CHARGING
-            || bat.status == BatteryStatus.FULL
-            || bat.status == BatteryStatus.NOT_CHARGING);
-
-        bat.secs_left = -1;
-
-        if (bat.status == BatteryStatus.DISCHARGING || bat.status == BatteryStatus.CHARGING) {
-            ulong charge_now  = 0;
-            ulong current_now = 0;
-            ulong charge_full = 0;
-
-            linsys::@try_field(
-                charge_now,
-                linsys::read_ulong_file(string::tformat("%s/charge_now", base)),
-                "sensor_battery::charge_now",
-                0
-            );
-            linsys::@try_field(
-                current_now,
-                linsys::read_ulong_file(string::tformat("%s/current_now", base)),
-                "sensor_battery::current_now",
-                0
-            );
-            linsys::@try_field(
-                charge_full,
-                linsys::read_ulong_file(string::tformat("%s/charge_full", base)),
-                "sensor_battery::charge_full",
-                0
-            );
-
-            if (bat.power_now > 0.0) {
-                if (bat.status == BatteryStatus.DISCHARGING) {
-                    bat.secs_left = (long)(bat.energy_now / bat.power_now * 3600.0);
-                } else {
-                    bat.secs_left = (long)((bat.energy_full - bat.energy_now) / bat.power_now
-                        * 3600.0);
-                }
-            } else if (current_now > 0) {
-                if (bat.status == BatteryStatus.DISCHARGING) {
-                    bat.secs_left = (long)((double)charge_now / (double)current_now * 3600.0);
-                } else if (charge_full > charge_now) {
-                    bat.secs_left = (long)((double)(charge_full - charge_now) / (double)current_now
-                        * 3600.0);
-                }
-            }
+        if (!plugged_valid && bat.status == BatteryStatus.CHARGING) {
+            bat.power_plugged = true;
+            bat.power_plugged_valid = true;
         }
 
         bats.push(bat);
@@ -643,6 +609,132 @@ fn SensorBattery[]? batteries(Allocator allocator) => @pool() {
     SensorBattery[] result = bats.to_array(allocator);
     transferred = true;
     return result;
+}
+
+fn long remaining_seconds(double now, double full, double rate, BatteryStatus status) @private {
+    if (!math::is_finite(
+        now
+    ) || !math::is_finite(
+        full
+    ) || !math::is_finite(rate) || now < 0.0 || full < 0.0 || rate <= 0.0) return -1;
+
+    double remaining;
+    switch (status) {
+        case DISCHARGING: remaining = now;
+        case CHARGING:    remaining = full > now ? full - now : 0.0;
+        default:          return -1;
+    }
+
+    double seconds = remaining / rate * 3600.0;
+    if (!math::is_finite(seconds) || seconds >= (double)long::max) return -1;
+    return (long)seconds;
+}
+
+fn SensorBattery battery_info(String base) @private => @pool() {
+    SensorBattery bat = { .secs_left = -1 };
+    bat.status = battery_status(read_sensor_text(tmem, string::tformat("%s/status", base)) ?? "");
+
+    if (try ulong capacity = linsys::read_ulong_file(string::tformat("%s/capacity", base))) {
+        if (capacity <= 100) {
+            bat.percent = (double)capacity;
+            bat.percent_valid = true;
+        }
+    }
+
+    ulong? enow    = linsys::read_ulong_file(string::tformat("%s/energy_now", base));
+    ulong? efull   = linsys::read_ulong_file(string::tformat("%s/energy_full", base));
+    ulong? cnow    = linsys::read_ulong_file(string::tformat("%s/charge_now", base));
+    ulong? cfull   = linsys::read_ulong_file(string::tformat("%s/charge_full", base));
+    ulong? voltage = linsys::read_ulong_file(string::tformat("%s/voltage_now", base));
+    long? power    = read_sensor_long(string::tformat("%s/power_now", base));
+    long? current  = read_sensor_long(string::tformat("%s/current_now", base));
+
+    if (try enow) {
+        bat.energy_now = (double)enow / 1000000.0;
+        bat.energy_now_valid = true;
+    } else if (try cnow && try voltage) {
+        bat.energy_now = (double)cnow * (double)voltage / 1000000000000.0;
+        bat.energy_now_valid = voltage > 0;
+    }
+
+    if (try efull) {
+        bat.energy_full = (double)efull / 1000000.0;
+        bat.energy_full_valid = true;
+    } else if (try cfull && try voltage) {
+        bat.energy_full = (double)cfull * (double)voltage / 1000000000000.0;
+        bat.energy_full_valid = voltage > 0;
+    }
+
+    if (try power) {
+        bat.power_now = math::abs((double)power) / 1000000.0;
+        bat.power_now_valid = true;
+    } else if (try current && try voltage) {
+        bat.power_now = math::abs((double)current) * (double)voltage / 1000000000000.0;
+        bat.power_now_valid = voltage > 0;
+    }
+
+    if (!bat.percent_valid) {
+        if (try enow && try efull) {
+            if (efull > 0 && enow <= efull) {
+                bat.percent = (double)enow / (double)efull * 100.0;
+                bat.percent_valid = true;
+            }
+        } else if (try cnow && try cfull) {
+            if (cfull > 0 && cnow <= cfull) {
+                bat.percent = (double)cnow / (double)cfull * 100.0;
+                bat.percent_valid = true;
+            }
+        }
+    }
+
+    //Do not mix charge and energy units or assume a missing numerator is zero
+    if (try enow && try power) {
+        if (bat.status == BatteryStatus.DISCHARGING) {
+            bat.secs_left = remaining_seconds(
+                (double)enow,
+                0.0,
+                math::abs((double)power),
+                bat.status
+            );
+        } else if (try efull) {
+            bat.secs_left = remaining_seconds(
+                (double)enow,
+                (double)efull,
+                math::abs((double)power),
+                bat.status
+            );
+        }
+    }
+
+    if (bat.secs_left < 0) {
+        if (try cnow && try current) {
+            if (bat.status == BatteryStatus.DISCHARGING) {
+                bat.secs_left = remaining_seconds(
+                    (double)cnow,
+                    0.0,
+                    math::abs((double)current),
+                    bat.status
+                );
+            } else if (try cfull) {
+                bat.secs_left = remaining_seconds(
+                    (double)cnow,
+                    (double)cfull,
+                    math::abs((double)current),
+                    bat.status
+                );
+            }
+        }
+    }
+
+    if (!bat.percent_valid) linsys::push_error("sensor_battery::capacity", linsys::NOT_FOUND);
+    if (!bat.energy_now_valid) linsys::push_error("sensor_battery::energy_now", linsys::NOT_FOUND);
+    if (!bat.energy_full_valid) linsys::push_error(
+        "sensor_battery::energy_full",
+        linsys::NOT_FOUND
+    );
+    if (!bat.power_now_valid) linsys::push_error("sensor_battery::power_now", linsys::NOT_FOUND);
+
+    return bat;
 }
 
 <*
@@ -658,15 +750,23 @@ fn void SensorBattery[].free(self, Allocator allocator) => linsys::free_slice(se
 fn void SensorBattery.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
 
 <*
- Power sensor identifier and current reading in watts.
+ Power sensor identifier and path, current reading in watts and energy in microjoules.
+ Check power_valid and energy_valid independently. Energy-only samples require
+ power_between() to estimate average power.
 *>
 struct SensorPower {
     String name;
     double current_watts;
+    String path;
+    ulong energy_uj;
+    ulong max_energy_range_uj;
+    bool power_valid;
+    bool energy_valid;
 }
 
 <*
- Read current power in watts.
+ Read power in watts when available, and energy counter samples from powercap domains.
+ An energy-only sample does not represent instantaneous power.
  @param allocator : `Allocator for the returned data.`
  @return `SensorPower records owned by the caller, or a fault. Release with free(allocator).`
 *>
@@ -674,74 +774,105 @@ fn SensorPower[]? power(Allocator allocator) => @pool() {
     List{SensorPower} out;
     out.init(allocator);
     bool transferred = false;
-
     defer {
-        if (!transferred) {
-            foreach (p : out) linsys::free_fields(p, allocator);
-        }
+        if (!transferred) foreach (p : out) p.free(allocator);
         out.free();
     }
 
-    if (try PathList hwmon_entries = io::path::ls(tmem, path::new(tmem, "/sys/class/hwmon")!)) {
-        foreach (entry : hwmon_entries) {
-            String hwmon = entry.file_tbasename()!;
-            String base  = string::tformat("/sys/class/hwmon/%s", hwmon);
+    foreach (entry : sensor_entries(tmem, "/sys/class/hwmon")!) {
+        String hwmon = entry.file_tbasename()!;
+        String base  = string::tformat("/sys/class/hwmon/%s", hwmon);
+        String name  = read_sensor_text(tmem, string::tformat("%s/name", base)) ?? hwmon;
 
-            String sensor_name = hwmon;
-            if (try File nf = file::open(string::tformat("%s/name", base), "r")) {
-                if (try String line = io::treadline(&nf)) sensor_name = line.trim();
-                (void)nf.close();
-            }
+        foreach (attr : sensor_entries(tmem, base)!) {
+            String file     = attr.file_tbasename()!;
+            String? channel = channel_name(file, "power", "_input");
+            if (catch channel) continue;
 
-            for (int i = 1; i <= 8; i++) {
-                String input      = string::tformat("%s/power%d_input", base, i);
-                ulong? microwatts = linsys::read_ulong_file(input);
-                if (catch err = microwatts) continue;
+            String input = string::tformat("%s/%s", base, file);
+            ulong? watts = linsys::read_ulong_file(input);
+            if (catch watts) continue;
 
-                out.push(
-                    {
-                        .name = string::format(allocator, "%s-power%d", sensor_name, i),
-                        .current_watts = (double)microwatts / 1000000.0,
-                    }
-                );
-            }
+            out.push(
+                {
+                    .name = string::format(allocator, "%s-%s", name, channel),
+                    .path = input.copy(allocator),
+                    .current_watts = (double)watts / 1000000.0,
+                    .power_valid = true,
+                }
+            );
         }
     }
 
-    if (try PathList powercap_entries = io::path::ls(
-        tmem,
-        path::new(tmem, "/sys/class/powercap")!
-    )) {
-        foreach (entry : powercap_entries) {
-            String cap_name = entry.file_tbasename()!;
-            String base     = string::tformat("/sys/class/powercap/%s", cap_name);
-
-            String sensor_name = cap_name;
-            if (try File nf = file::open(string::tformat("%s/name", base), "r")) {
-                if (try String line = io::treadline(&nf)) sensor_name = line.trim();
-                (void)nf.close();
-            }
-
-            String input       = string::tformat("%s/energy_uj", base);
-            ulong? microjoules = linsys::read_ulong_file(input);
-            if (catch err = microjoules) continue;
-
-            String power_input = string::tformat("%s/power_uw", base);
-            ulong? microwatts  = linsys::read_ulong_file(power_input);
-
-            if (catch microwatts) continue;
-            out.push(
-                {
-                    .name = sensor_name.copy(allocator),
-                    .current_watts = (double)microwatts / 1000000.0,
-                }
-            );
+    // powercap class exposes symlinks for zones and subzones.
+    foreach (entry : sensor_entries(tmem, "/sys/class/powercap")!) {
+        String id   = entry.file_tbasename()!;
+        String base = string::tformat("/sys/class/powercap/%s", id);
+        if (try SensorPower sample = powercap_sample(allocator, base, id)) {
+            out.push(sample);
         }
     }
 
     SensorPower[] result = out.to_array(allocator);
     transferred = true;
     return result;
+}
+
+fn SensorPower? powercap_sample(Allocator allocator, String base, String id) @private => @pool() {
+    SensorPower sample = { };
+
+    if (try ulong energy = linsys::read_ulong_file(string::tformat("%s/energy_uj", base))) {
+        sample.energy_uj = energy;
+        sample.energy_valid = true;
+        sample.max_energy_range_uj = linsys::read_ulong_file(
+            string::tformat("%s/max_energy_range_uj", base)
+        ) ?? 0;
+    }
+
+    if (try ulong power = linsys::read_ulong_file(string::tformat("%s/power_uw", base))) {
+        sample.current_watts = (double)power / 1000000.0;
+        sample.power_valid = true;
+    }
+
+    if (!sample.energy_valid && !sample.power_valid) return linsys::NOT_FOUND~;
+
+    sample.name = (read_sensor_text(tmem, string::tformat("%s/name", base)) ?? id).copy(allocator);
+    sample.path = base.copy(allocator);
+    return sample;
+}
+
+<*
+ Compute average watts from two energy samples of the same sensor. Supports a single
+ counter wrap when the range is known; sample frequently enough to avoid multiple wraps.
+ @param previous : `Earlier energy sample.`
+ @param current : `Later energy sample of the same sensor.`
+ @param elapsed_seconds : `Positive finite time between readings in seconds.`
+ @return `Average watts, or a fault if the samples cannot be compared.`
+*>
+fn double? power_between(SensorPower previous, SensorPower current, double elapsed_seconds) {
+    if (!linsys::valid_interval(
+        elapsed_seconds
+    ) || previous.path
+        != current.path || previous.name != current.name) return linsys::INVALID_ARGUMENT~;
+    if (!previous.energy_valid || !current.energy_valid) return linsys::NOT_SUPPORTED~;
+    if (previous.max_energy_range_uj != current.max_energy_range_uj) {
+        return linsys::COUNTER_RESET~;
+    }
+
+    ulong max = current.max_energy_range_uj;
+    if (max > 0 && (previous.energy_uj > max || current.energy_uj > max)) {
+        return linsys::PARSE_ERROR~;
+    }
+
+    ulong delta;
+    if (current.energy_uj >= previous.energy_uj) {
+        delta = current.energy_uj - previous.energy_uj;
+    } else {
+        if (max == 0) return linsys::COUNTER_RESET~;
+        delta = max - previous.energy_uj + current.energy_uj;
+    }
+
+    return (double)delta / elapsed_seconds / 1000000.0;
 }
 
 <*
@@ -766,8 +897,8 @@ fn void test_sensor_temperatures() @test {
 
         foreach (temp : temps_opt) {
             assert(temp.name.len > 0);
-            assert(temp.current >= 0.0);
-            assert(temp.critical >= 0.0);
+            assert(math::is_finite(temp.current));
+            if (temp.critical_valid) assert(math::is_finite(temp.critical));
         }
     };
 }
@@ -793,13 +924,11 @@ fn void test_sensor_power_wattage() @test {
         if (catch err = power_opt) return;
 
         SensorPower[] pwr = power_opt;
-        defer {
-            foreach (p : pwr) linsys::free_fields(p, alloc);
-            linsys::free_slice(pwr, alloc);
-        }
+        defer pwr.free(alloc);
 
         foreach (p : pwr) {
-            assert(p.current_watts >= 0.0);
+            assert(p.power_valid || p.energy_valid);
+            if (p.power_valid) assert(p.current_watts >= 0.0);
         }
     };
 }
@@ -819,10 +948,67 @@ fn void test_fan_poller() @test {
 
         for (int i = 0; i < 100; i++) {
             poller.@poll(; SensorFan[] sf) {
-                assert(sf.len > 0);
+                foreach (fan : sf) assert(fan.current >= 0);
             }!!;
         }
 
         poller.close();
+    };
+}
+
+
+fn void test_sensor_channel_name() @test {
+    assert(channel_name("temp97_input", "temp", "_input")!! == "temp97");
+    assert(channel_name("fan64_input", "fan", "_input")!! == "fan64");
+}
+
+fn void test_sensor_battery_remaining_seconds() @test {
+    assert(remaining_seconds(20.0, 40.0, 10.0, BatteryStatus.DISCHARGING) == 7200);
+    assert(remaining_seconds(20.0, 40.0, 10.0, BatteryStatus.CHARGING) == 7200);
+    assert(remaining_seconds(50.0, 40.0, 10.0, BatteryStatus.CHARGING) == 0);
+    assert(remaining_seconds(20.0, 40.0, 0.0, BatteryStatus.CHARGING) == -1);
+}
+
+fn void test_sensor_power_energy_wrap() @test {
+    SensorPower a = {
+        .path = "/rapl",
+        .energy_valid = true,
+        .energy_uj = 9000000,
+        .max_energy_range_uj = 10000000
+    };
+
+    SensorPower b = a;
+
+    b.energy_uj = 1000000;
+    assert(power_between(a, b, 2.0)!! == 1.0);
+    b.energy_uj = 9500000;
+    assert(power_between(a, b, 1.0)!! == 0.5);
+}
+
+fn void test_sensor_battery_charge_fixture() @test {
+    linsys::@tracker(; Allocator alloc) {
+        SensorBattery[] bats = batteries_from(alloc, "test/fixtures/power_supply")!!;
+        defer bats.free(alloc);
+
+        assert(bats.len == 1);
+        SensorBattery bat = bats[0];
+        assert(bat.percent_valid && bat.percent == 50.0);
+        assert(bat.energy_now_valid && bat.energy_now == 24.0);
+        assert(bat.energy_full_valid && bat.energy_full == 48.0);
+        assert(bat.power_now_valid && bat.power_now == 12.0);
+        assert(bat.secs_left == 7200);
+        assert(bat.power_plugged_valid && !bat.power_plugged);
+    };
+}
+
+fn void test_sensor_energy_only_fixture() @test {
+    linsys::@tracker(; Allocator alloc) {
+        SensorPower p = powercap_sample(alloc, "test/fixtures/rapl", "rapl")!!;
+        defer p.free(alloc);
+
+        assert(p.name == "package-0");
+        assert(p.energy_valid && p.energy_uj == 1500000);
+        assert(p.max_energy_range_uj == 10000000);
+        assert(!p.power_valid);
     };
 }

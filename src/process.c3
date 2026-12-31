@@ -5,6 +5,7 @@ import std::io::file;
 import libc;
 import std::core::string;
 import std::collections::list;
+import std::collections::set;
 import std::net;
 import std::os::posix;
 import std::thread;
@@ -57,17 +58,20 @@ struct MemoryMap {
 
 <*
  Process details that may be partially populated when individual field reads fail.
+ Check uid_valid and gid_valid before using the unsigned UID and GID.
 *>
 struct ProcessInfo {
     Process process;
     String exe_path;
     String cmdline;
     String terminal;
-    int uid;
-    int gid;
+    uint uid;
+    uint gid;
     int threads;
     ulong vm_size;
     ulong vm_rss;
+    bool uid_valid;
+    bool gid_valid;
 }
 
 <*
@@ -81,13 +85,18 @@ struct CpuTimes {
 }
 
 <*
- Cumulative process I/O operations and byte counts.
+ Cumulative process I/O counters. read_count and write_count count I/O syscalls;
+ read_chars and write_chars count bytes passed to those calls. read_bytes and write_bytes
+ count storage I/O bytes; cancelled_write_bytes counts cancelled writeback bytes.
 *>
 struct IoCounters {
     ulong read_count;
     ulong write_count;
     ulong read_bytes;
     ulong write_bytes;
+    ulong read_chars;
+    ulong write_chars;
+    ulong cancelled_write_bytes;
 }
 
 <*
@@ -172,15 +181,27 @@ struct RLimitEntry {
 }
 
 <*
- Process CPU time and system clock ticks sampled together for utilization calculations.
+ Process identity in the current procfs, consisting of PID and start ticks since boot.
+ Do not persist this identity across reboots.
+*>
+struct ProcessId {
+    int pid;
+    ulong start_ticks;
+}
+
+<*
+ Process CPU time in seconds and system clock ticks sampled together for utilization
+ calculations. id identifies the process instance.
 *>
 struct CpuSnapshot {
     double proc_time;
     ulong total_time;
+    ProcessId id;
 }
 
 <*
- Process ID and baseline updated by each successful CPU percentage query.
+ Process identity and CPU baseline updated on successful queries or counter resets.
+ Sampling fails if the original process exits or the PID is reused.
 *>
 struct ProcessPoller {
     int pid;
@@ -196,6 +217,8 @@ extern fn CInt openat(CInt dirfd, ZString pathname, CInt flags) @private;
 extern fn CInt close(CInt fd) @private;
 
 fn ProcContext? open_proc_context(int pid) @private => @pool() {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
+
     ZString path = string::tformat("/proc/%d", pid).zstr_tcopy();
     CInt fd      = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
@@ -229,7 +252,12 @@ fn ProcessInfo? info(Allocator allocator, int pid) => @pool() {
     ProcessInfo proc = { };
     bool completed   = false;
     defer if (!completed) proc.free(allocator);
-    Process p = { .pid = pid };
+
+    Process p       = { .pid = pid, .state = ProcState.UNKNOWN };
+
+    bool found_name = false;
+    bool found_pid  = false;
+
     defer if (!completed) p.free(allocator);
 
     String? lines = linsys::read_proc_stream(tmem, stream);
@@ -250,24 +278,36 @@ fn ProcessInfo? info(Allocator allocator, int pid) => @pool() {
             case "Uid":
                 String[] values = linsys::split_whitespace(data);
                 if (values.len > 0) {
-                    linsys::@try_field(proc.uid, values[0].to_int(), "processinfo::uid", 0);
+                    if (try uint uid = values[0].to_uint()) {
+                        proc.uid = uid;
+                        proc.uid_valid = true;
+                    } else {
+                        linsys::push_error("processinfo::uid", linsys::PARSE_ERROR);
+                    }
                 }
 
             case "Gid":
                 String[] values = linsys::split_whitespace(data);
                 if (values.len > 0) {
-                    linsys::@try_field(proc.gid, values[0].to_int(), "processinfo::gid", 0);
+                    if (try uint gid = values[0].to_uint()) {
+                        proc.gid = gid;
+                        proc.gid_valid = true;
+                    } else {
+                        linsys::push_error("processinfo::gid", linsys::PARSE_ERROR);
+                    }
                 }
 
             case "Pid":
-                linsys::@try_field(p.pid, data.to_int(), "processinfo::pid", 0);
+                p.pid = data.to_int()!;
+                found_pid = true;
 
             case "PPid":
                 linsys::@try_field(p.ppid, data.to_int(), "processinfo::ppid", 0);
 
             case "Name":
-                if (p.name.len > 0) mem::alloc::free(allocator, p.name);
+                if (found_name) mem::alloc::free(allocator, p.name);
                 p.name = data.copy(allocator);
+                found_name = true;
 
             case "VmSize":
                 String[] values = linsys::split_whitespace(data);
@@ -303,6 +343,8 @@ fn ProcessInfo? info(Allocator allocator, int pid) => @pool() {
                 continue;
         }
     }
+
+    if (!found_pid || !found_name || p.pid != pid) return linsys::PARSE_ERROR~;
 
     linsys::@try_field(proc.exe_path, read_exe_helper(allocator, ctx), "exe", "".copy(allocator));
     linsys::@try_field(
@@ -345,13 +387,15 @@ fn ProcState proc_state(char c) @private {
         case 'P': return ProcState.PARKED;
         case 'K': return ProcState.WAKE_KILL;
         case 'W': return ProcState.WAKING;
-        default: return ProcState.UNKNOWN;
+        default:  return ProcState.UNKNOWN;
     }
 }
 
 fn Process? proc_helper(Allocator allocator, ProcContext ctx) @private => @pool() {
-    Process p      = { };
-    bool completed = false;
+    Process p       = { .pid = ctx.pid, .state = ProcState.UNKNOWN };
+    bool found_name = false;
+    bool found_pid  = false;
+    bool completed  = false;
     defer if (!completed) p.free(allocator);
 
     CFile stream = open_proc_stream(ctx, "status")!;
@@ -374,14 +418,16 @@ fn Process? proc_helper(Allocator allocator, ProcContext ctx) @private => @pool(
 
         switch (key) {
             case "Pid":
-                linsys::@try_field(p.pid, data.to_int(), "process::pid", 0);
+                p.pid = data.to_int()!;
+                found_pid = true;
 
             case "PPid":
                 linsys::@try_field(p.ppid, data.to_int(), "process::ppid", 0);
 
             case "Name":
-                if (p.name.len > 0) mem::alloc::free(allocator, p.name);
+                if (found_name) mem::alloc::free(allocator, p.name);
                 p.name = data.copy(allocator);
+                found_name = true;
 
             case "State":
                 if (data.len > 0) {
@@ -396,6 +442,8 @@ fn Process? proc_helper(Allocator allocator, ProcContext ctx) @private => @pool(
     if (libc::ferror(stream) != 0) {
         return linsys::IO_ERROR~;
     }
+
+    if (!found_pid || !found_name || p.pid != ctx.pid) return linsys::PARSE_ERROR~;
 
     completed = true;
     return p;
@@ -436,8 +484,9 @@ fn CFile? open_proc_stream(ProcContext ctx, ZString filename) @private {
     CFile stream = libc::fdopen(fd, "r");
 
     if (stream == null) {
+        fault err = linsys::errno_to_fault();
         (void)close(fd);
-        return linsys::errno_to_fault()~;
+        return err~;
     }
 
     return stream;
@@ -520,13 +569,7 @@ fn String? readlink_alloc(Allocator allocator, ZString path) @private {
 extern fn sz readlinkat(CInt dirfd, ZString pathname, char* buf, usz bufsiz);
 
 fn String? read_exe_helper(Allocator allocator, ProcContext ctx) @private {
-    char[4096] buf;
-
-    sz n = readlinkat(ctx.dirfd, "exe", &buf, 4096);
-    if (n < 0) return linsys::errno_to_fault()~;
-    if (n >= 4096) return linsys::IO_ERROR~;
-
-    return ((String)buf[:(usz)n]).copy(allocator);
+    return readlinkat_alloc(allocator, ctx.dirfd, "exe");
 }
 
 <*
@@ -571,7 +614,7 @@ fn int[]? list_pids(Allocator allocator) => @pool() {
 *>
 fn bool exists(int pid) => @pool() {
     String path = string::tformat("/proc/%d", pid);
-    return os::native_file_or_dir_exists(path);
+    return pid > 0 && os::native_file_or_dir_exists(path);
 }
 
 <*
@@ -581,18 +624,11 @@ fn bool exists(int pid) => @pool() {
  @return `Working directory path in caller-allocated storage, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
-fn String? cwd(Allocator allocator, int pid) {
-    String path    = string::tformat("/proc/%d/cwd", pid);
-    String? result = readlink_alloc(allocator, path.zstr_tcopy());
-    if (catch result) {
-        switch (libc::errno()) {
-            case EACCES:
-            case EPERM: return linsys::PERMISSION_DENIED~;
-            case ENOENT: return linsys::PROCESS_EXITED~;
-            default: return linsys::IO_ERROR~;
-        }
-    }
-    return result;
+fn String? cwd(Allocator allocator, int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    return readlinkat_alloc(allocator, ctx.dirfd, "cwd");
 }
 
 fn String? read_environ_helper(Allocator allocator, ProcContext ctx) @private {
@@ -683,6 +719,9 @@ fn String? environ_get(Allocator allocator, int pid, String key) => @pool() {
  @require pid > 0 : "pid must be positive"
 *>
 fn String[]? fd_paths(Allocator allocator, int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
     List{String} fds;
     fds.init(allocator);
     bool transferred = false;
@@ -691,14 +730,12 @@ fn String[]? fd_paths(Allocator allocator, int pid) => @pool() {
         fds.free();
     }
 
-    String proc_fd = string::tformat("/proc/%d/fd", pid);
-    Path path      = path::new(tmem, proc_fd)!;
-    PathList list  = io::path::ls(tmem, path)!;
-
-    foreach (l : list) {
-        String full = string::tformat("%s/%s", proc_fd, l.file_tbasename()!);
-        if (try String target = readlink_alloc(allocator, full.zstr_tcopy())) {
+    foreach (fd : fds_helper(tmem, ctx)!) {
+        ZString path = string::tformat("fd/%d", fd).zstr_tcopy();
+        if (try String target = readlinkat_alloc(allocator, ctx.dirfd, path)) {
             fds.push(target);
+        } else {
+            linsys::push_error("fd_paths::link", linsys::READ_LINK_ERROR);
         }
     }
 
@@ -800,7 +837,9 @@ fn MemoryMap[]? maps(Allocator allocator, int pid) => @pool() {
         linsys::@try_field(entry.inode, split[4].to_long(), "memorymap::inode", 0);
 
         if (split.len > 5) {
-            entry.pathname = string::tjoin(split[5..], " ").trim().copy(allocator);
+            // Keep spaces in the pathnamem only the leading column separator is padding.
+            usz offset = (usz)(split[5].ptr - line.ptr);
+            entry.pathname = line[offset..].copy(allocator);
         }
 
         mm.push(entry);
@@ -832,9 +871,9 @@ fn String flags_to_mode(int flags, Allocator allocator) @private => @pool() {
     String access;
 
     switch (flags & 3) {
-        case 0: access = "r";
-        case 1: access = "w";
-        case 2: access = "rw";
+        case 0:  access = "r";
+        case 1:  access = "w";
+        case 2:  access = "rw";
         default: access = "?";
     }
 
@@ -868,7 +907,7 @@ fn String? readlinkat_alloc(Allocator allocator, CInt dirfd, ZString path) @priv
     while (true) {
         char* buf = mem::alloc::malloc(allocator, capacity);
 
-        sz n = readlinkat(dirfd, path, buf, (ulong)capacity);
+        sz n = readlinkat(dirfd, path, buf, (usz)capacity);
 
         if (n < 0) {
             fault err = linsys::errno_to_fault();
@@ -932,7 +971,6 @@ fn OpenFile[]? open_files(Allocator allocator, int pid) => @pool() {
         }
 
         OpenFile entry = { .fd = fd, .path = target };
-
 
 
         {
@@ -1061,8 +1099,8 @@ fn void? read_connections(
     String filename;
 
     switch (proto) {
-        case TCP: filename = "net/tcp";
-        case UDP: filename = "net/udp";
+        case TCP:  filename = "net/tcp";
+        case UDP:  filename = "net/udp";
         case TCP6: filename = "net/tcp6";
         case UDP6: filename = "net/udp6";
     }
@@ -1136,45 +1174,24 @@ fn void? read_connections(
             continue;
         }
 
-        Connection entry = {
-            .local_port = (int)local_port,
-            .remote_port = (int)remote_port,
-            .state = linsys::tcp_state(raw[3]),
-            .protocol = proto,
-        };
+        String? local  = linsys::parse_ip(tmem, raw[1][:colon_l], is_v6);
+        String? remote = linsys::parse_ip(tmem, raw[2][:colon_r], is_v6);
 
-        bool transferred = false;
-
-
-
-        {
-            defer if (!transferred) entry.free(allocator);
-
-            if (is_v6) {
-                entry.local_addr = linsys::ip_to_string_v6(
-                    allocator,
-                    linsys::parse_addr6(raw[1][:colon_l])
-                );
-
-                entry.remote_addr = linsys::ip_to_string_v6(
-                    allocator,
-                    linsys::parse_addr6(raw[2][:colon_r])
-                );
-            } else {
-                entry.local_addr = linsys::ip_to_string(
-                    allocator,
-                    linsys::parse_addr(raw[1][:colon_l])
-                );
-
-                entry.remote_addr = linsys::ip_to_string(
-                    allocator,
-                    linsys::parse_addr(raw[2][:colon_r])
-                );
-            }
-
-            out.push(entry);
-            transferred = true;
+        if (catch local, remote) {
+            linsys::push_error("connection::address", linsys::PARSE_ERROR);
+            continue;
         }
+
+        out.push(
+            {
+                .local_addr = local.copy(allocator),
+                .remote_addr = remote.copy(allocator),
+                .local_port = (int)local_port,
+                .remote_port = (int)remote_port,
+                .state = linsys::tcp_state(raw[3]),
+                .protocol = proto,
+            }
+        );
     }
 }
 
@@ -1249,86 +1266,94 @@ fn void Connection.free(self, Allocator allocator) => linsys::free_fields(self, 
  @return `Process start time in Unix seconds, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
-fn double? create_time(int pid) => @pool() {
-    String p  = string::tformat("/proc/%d/stat", pid);
-    File file = file::open(p, "r")!;
-    defer (void)file.close();
-
-    String raw      = linsys::read_file(file)!;
-    String[] fields = parse_proc_stat_fields(tmem, raw)!;
-
-    if (fields.len < 20) return linsys::PARSE_ERROR~;
-
-    ulong? val = fields[19].to_ulong();
-
-    if (catch val) return linsys::PARSE_ERROR~;
-
-    ulong btime = system::boot_time()!;
-    ulong clk   = system::clktck();
+fn double? create_time(int pid) {
+    ProcessId id = process_id(pid)!;
+    ulong btime  = system::boot_time()!;
+    ulong clk    = system::clktck();
 
     if (clk == 0) return linsys::PARSE_ERROR~;
-
-    return (double)btime + ((double)val / (double)clk);
+    return (double)btime + (double)id.start_ticks / (double)clk;
 }
 
 fn String[]? parse_proc_stat_fields(Allocator allocator, String raw) @private => @pool() {
+    sz lp = raw.index_of_char('(')!;
     sz rp = raw.rindex_of(")")!;
 
-    if (rp + 2 >= raw.len || raw[rp + 1] != ' ') return linsys::PARSE_ERROR~;
-    String after = raw[(rp + 2)..];
-
-    String[] raw_fields = linsys::split_whitespace(after);
-
-    List{String} fields;
-    fields.init(allocator);
-    defer fields.free();
-
-    foreach (f : raw_fields) {
-        if (f.len > 0) {
-            fields.push(f);
-        }
+    if (lp >= rp || rp + 2 >= raw.len || raw[rp + 1] != ' ') {
+        return linsys::PARSE_ERROR~;
     }
 
-    return fields.to_array(allocator);
+    String[] fields = linsys::split_whitespace(raw[rp + 2..]);
+    if (fields.len < 1 || fields[0].len != 1) return linsys::PARSE_ERROR~;
+
+    String[] output = mem::alloc::alloc_array(allocator, String, fields.len);
+    output[:fields.len] = fields[:fields.len];
+    return output;
 }
 
 fn CpuTimes? cpu_times_parse(String path) @private => @pool() {
-    CpuTimes cpu = { };
-    File file    = file::open(path, "r")!;
+    File file = file::open(path, "r")!;
     defer (void)file.close();
-    String raw      = linsys::read_file(file)!;
-    String[] fields = parse_proc_stat_fields(tmem, raw)!;
 
+    String raw = linsys::read_file(file)!;
+    return cpu_times_fields(parse_proc_stat_fields(tmem, raw)!);
+}
+
+fn CpuTimes? cpu_times_fields(String[] fields) @private {
     if (fields.len < 15) return linsys::PARSE_ERROR~;
 
-    {
-        double clk = system::clktck();
-        if (clk <= 0.0) return linsys::PARSE_ERROR~;
+    double clk = system::clktck();
+    if (clk <= 0.0) return linsys::PARSE_ERROR~;
 
-        if (try double utime = fields[11].to_double()) {
-            cpu.user = utime / clk;
-        } else {
-            linsys::push_error("cputimes::user", linsys::PARSE_ERROR);
-        }
-        if (try double stime = fields[12].to_double()) {
-            cpu.system = stime / clk;
-        } else {
-            linsys::push_error("cputimes::system", linsys::PARSE_ERROR);
-        }
+    return {
+        .user = (double)fields[11].to_ulong()! / clk,
+        .system = (double)fields[12].to_ulong()! / clk,
+        .children_user = (double)fields[13].to_long()! / clk,
+        .children_system = (double)fields[14].to_long()! / clk,
+    };
+}
 
-        if (try double cutime = fields[13].to_double()) {
-            cpu.children_user = cutime / clk;
-        } else {
-            linsys::push_error("cputimes::childre_user", linsys::PARSE_ERROR);
-        }
+fn String? read_context_stat(ProcContext ctx, Allocator allocator) @private {
+    CFile stream = open_proc_stream(ctx, "stat")!;
+    defer (void)libc::fclose(stream);
 
-        if (try double cstime = fields[14].to_double()) {
-            cpu.children_system = cstime / clk;
-        } else {
-            linsys::push_error("cputimes::children_system", linsys::PARSE_ERROR);
-        }
-    }
-    return cpu;
+    return linsys::read_proc_stream(allocator, stream);
+}
+
+<*
+ Capture a process identity for subsequent comparisons and identity-checked signaling.
+ @param pid : `Positive process ID to inspect.`
+ @return `ProcessId, or a fault.`
+*>
+fn ProcessId? process_id(int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    return process_id_helper(ctx);
+}
+
+fn ProcessId? process_id_helper(ProcContext ctx) @private => @pool() {
+    String raw      = read_context_stat(ctx, tmem)!;
+    String[] fields = parse_proc_stat_fields(tmem, raw)!;
+
+    if (fields.len < 20) return linsys::PARSE_ERROR~;
+    return { .pid = ctx.pid, .start_ticks = fields[19].to_ulong()! };
+}
+
+fn bool same_process(ProcessId a, ProcessId b) @private {
+    return a.pid == b.pid && a.start_ticks == b.start_ticks;
+}
+
+fn ProcContext? open_identity(ProcessId id) @private {
+    ProcContext ctx = open_proc_context(id.pid)!;
+    bool completed  = false;
+    defer if (!completed) close_proc_context(ctx);
+
+    ProcessId current = process_id_helper(ctx)!;
+    if (!same_process(id, current)) return linsys::PROCESS_EXITED~;
+
+    completed = true;
+    return ctx;
 }
 
 <*
@@ -1338,8 +1363,11 @@ fn CpuTimes? cpu_times_parse(String path) @private => @pool() {
  @require pid > 0 : "pid must be positive"
 *>
 fn CpuTimes? cpu_times(int pid) => @pool() {
-    String p = string::tformat("/proc/%d/stat", pid);
-    return cpu_times_parse(p)!;
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    String raw = read_context_stat(ctx, tmem)!;
+    return cpu_times_fields(parse_proc_stat_fields(tmem, raw)!);
 }
 
 <*
@@ -1351,11 +1379,24 @@ fn CpuTimes? cpu_times(int pid) => @pool() {
  @require tid > 0 : "tid must be positive"
 *>
 fn CpuTimes? cpu_times_threads(int pid, int tid) => @pool() {
-    String p = string::tformat("/proc/%d/task/%d/stat", pid, tid);
-    return cpu_times_parse(p)!;
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    return cpu_times_thread_helper(ctx, tid);
+}
+
+fn CpuTimes? cpu_times_thread_helper(ProcContext ctx, int tid) @private => @pool() {
+    if (tid <= 0) return linsys::INVALID_ARGUMENT~;
+
+    CFile stream = open_proc_stream(ctx, string::tformat("task/%d/stat", tid).zstr_tcopy())!;
+    defer (void)libc::fclose(stream);
+
+    String raw = linsys::read_proc_stream(tmem, stream)!;
+    return cpu_times_fields(parse_proc_stat_fields(tmem, raw)!);
 }
 
 // Should I even keep this?
+
 <*
  Capture the initial sample for repeated process measurements.
  @param pid : `Process ID to inspect.`
@@ -1376,13 +1417,17 @@ fn ProcessPoller? poller(int pid) {
  @return `CPU percentage or a fault. Returns zero when total time does not advance.`
 *>
 fn double? cpu_percent_between(CpuSnapshot first, CpuSnapshot last) {
-    if (last.total_time <= first.total_time) return 0.0;
+    if (!same_process(first.id, last.id)) return linsys::PROCESS_EXITED~;
+    if (last.total_time < first.total_time) return linsys::COUNTER_RESET~;
+    if (last.total_time == first.total_time) return 0.0;
 
     ulong clk = system::clktck();
     if (clk == 0) return linsys::PARSE_ERROR~;
 
     double proc_delta = last.proc_time - first.proc_time;
-    if (proc_delta < 0.0) return linsys::PROCESS_EXITED~;
+    if (!math::is_finite(proc_delta) || proc_delta < 0.0) {
+        return linsys::COUNTER_RESET~;
+    }
 
     double total_delta = (double)(last.total_time - first.total_time) / (double)clk;
 
@@ -1395,33 +1440,131 @@ fn double? cpu_percent_between(CpuSnapshot first, CpuSnapshot last) {
 *>
 fn double? ProcessPoller.cpu_percent(&self) {
     CpuSnapshot current = cpu_snapshot(self.pid)!;
-    double pct          = cpu_percent_between(self.last_snapshot, current)!;
+    double? pct         = cpu_percent_between(self.last_snapshot, current);
+    if (catch err = pct) {
+        if (err == linsys::COUNTER_RESET) self.last_snapshot = current;
+        return err~;
+    }
     self.last_snapshot = current;
 
     return pct;
 }
 
 <*
+ Divide resident memory by total system RAM and multiply by 100.
+ @param pid : `Process ID to inspect.`
+ @return `Resident memory as a percentage of system RAM, or a fault.`
+*>
+fn double? memory_percent(int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    return memory_percent_helper(ctx);
+}
+
+fn double? memory_percent_helper(ProcContext ctx) @private => @pool() {
+    CFile stream = open_proc_stream(ctx, "status")!;
+    defer (void)libc::fclose(stream);
+
+    String content = linsys::read_proc_stream(tmem, stream)!;
+    foreach (line : content.tsplit("\n")) {
+        if (!line.starts_with("VmRSS:")) continue;
+
+        String[] fields = linsys::split_whitespace(line["VmRSS:".len..]);
+        if (fields.len < 2 || fields[1] != "kB") return linsys::PARSE_ERROR~;
+
+        ulong rss   = fields[0].to_ulong()!;
+        ulong total = parse_proc_ulong("/proc/meminfo", "MemTotal")!;
+        if (total == 0) return linsys::PARSE_ERROR~;
+
+        return (double)rss / (double)total * 100.0;
+    }
+
+    return linsys::NOT_FOUND~;
+}
+
+<*
+ Read cumulative process I/O counts and bytes.
+ @param pid : `Process ID to inspect.`
+ @return `IoCounters, or a fault.`
+*>
+fn IoCounters? io_counters(int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    return io_counters_helper(ctx);
+}
+
+fn IoCounters? io_counters_helper(ProcContext ctx) @private => @pool() {
+    CFile stream = open_proc_stream(ctx, "io")!;
+    defer (void)libc::fclose(stream);
+
+    return parse_io_counters(linsys::read_proc_stream(tmem, stream)!);
+}
+
+fn IoCounters? parse_io_counters(String content) @private => @pool() {
+    IoCounters ioc   = { };
+    bool found_read  = false;
+    bool found_write = false;
+
+    foreach (line : content.tsplit("\n")) {
+        if (line.len == 0) continue;
+        sz? colon = line.index_of_char(':');
+        if (catch colon) return linsys::PARSE_ERROR~;
+
+        String key   = line[:colon].trim();
+        String value = line[colon + 1..].trim();
+
+        switch (key) {
+            case "rchar": ioc.read_chars = value.to_ulong()!;
+            case "wchar": ioc.write_chars = value.to_ulong()!;
+            case "syscr":
+                ioc.read_count = value.to_ulong()!;
+                found_read = true;
+            case "syscw":
+                ioc.write_count = value.to_ulong()!;
+                found_write = true;
+            case "read_bytes":            ioc.read_bytes = value.to_ulong()!;
+            case "write_bytes":           ioc.write_bytes = value.to_ulong()!;
+            case "cancelled_write_bytes": ioc.cancelled_write_bytes = value.to_ulong()!;
+        }
+    }
+
+    if (!found_read || !found_write) return linsys::PARSE_ERROR~;
+    return ioc;
+}
+
+<*
  Read current resident memory as a percentage of RAM.
  @return `Resident memory as a percentage of system RAM, or a fault.`
 *>
-fn double? ProcessPoller.memory_percent(&self) {
-    return memory_percent(self.pid);
+fn double? ProcessPoller.memory_percent(&self) => @pool() {
+    ProcContext ctx = open_identity(self.last_snapshot.id)!;
+    defer close_proc_context(ctx);
+
+    return memory_percent_helper(ctx);
 }
 
 <*
  Read current cumulative I/O counters.
  @return `IoCounters, or a fault.`
 *>
-fn IoCounters? ProcessPoller.io_counters(&self) {
-    return io_counters(self.pid);
+fn IoCounters? ProcessPoller.io_counters(&self) => @pool() {
+    ProcContext ctx = open_identity(self.last_snapshot.id)!;
+    defer close_proc_context(ctx);
+
+    return io_counters_helper(ctx);
 }
 
 <*
- Check whether the stored PID exists.
- @return `True if the process is currently visible.`
+ Check whether the original process instance still exists.
+ @return `True if the PID and start tick still match.`
 *>
-fn bool ProcessPoller.exists(&self) => exists(self.pid);
+fn bool ProcessPoller.exists(&self) {
+    ProcessId? id = process_id(self.pid);
+    if (catch id) return false;
+    return same_process(self.last_snapshot.id, id);
+}
 
 <*
  Capture a CPU baseline without sleeping.
@@ -1429,10 +1572,23 @@ fn bool ProcessPoller.exists(&self) => exists(self.pid);
  @return `CpuSnapshot, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
-fn CpuSnapshot? cpu_snapshot(int pid) {
-    CpuTimes times = cpu_times(pid)!;
+fn CpuSnapshot? cpu_snapshot(int pid) => @pool() {
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+
+    String raw      = read_context_stat(ctx, tmem)!;
+    String[] fields = parse_proc_stat_fields(tmem, raw)!;
+
+    if (fields.len < 20) return linsys::PARSE_ERROR~;
+
+    CpuTimes times = cpu_times_fields(fields)!;
     ulong total    = linsys::read_total_cpu_time()!;
-    return { times.user + times.system, total };
+
+    return {
+        .proc_time = times.user + times.system,
+        .total_time = total,
+        .id = { .pid = pid, .start_ticks = fields[19].to_ulong()! },
+    };
 }
 
 <*
@@ -1443,35 +1599,21 @@ fn CpuSnapshot? cpu_snapshot(int pid) {
  @require pid > 0 : "pid must be positive"
 *>
 fn double? cpu_percent_from(CpuSnapshot first, int pid) {
-    CpuTimes times = cpu_times(pid)!;
-    ulong total2   = linsys::read_total_cpu_time()!;
-
-    if (total2 <= first.total_time) return 0.0;
-
-    ulong clk = system::clktck();
-    if (clk == 0) return linsys::PARSE_ERROR~;
-
-    double proc_delta  = (times.user + times.system) - first.proc_time;
-    double total_delta = (double)(total2 - first.total_time) / (double)clk;
-
-    if (proc_delta < 0.0) {
-        return linsys::PROCESS_EXITED~;
-    }
-
-    return (proc_delta / total_delta) * 100.0;
+    return cpu_percent_between(first, cpu_snapshot(pid)!);
 }
 
 <*
- Block for the interval in seconds and measure CPU use.
+ Block for the interval in seconds and measure CPU use. A nonpositive PID or an invalid
+ interval returns INVALID_ARGUMENT.
  @param pid : `Process ID to inspect.`
- @param interval : `Time to wait between samples, in seconds.`
+ @param interval : `Finite nonnegative time to wait between samples, in seconds.`
  @return `CPU usage as a percentage, or a fault.`
- @require pid > 0 : "pid must be positive"
- @require interval >= 0.0 : "interval must be non-negative"
 *>
 fn double? cpu_percent(int pid, double interval) {
+    if (pid <= 0 || !math::is_finite(interval) || interval < 0.0
+        || interval >= (double)long::max / 1000.0) return linsys::INVALID_ARGUMENT~;
+
     CpuSnapshot snap = cpu_snapshot(pid)!;
-    if (interval > (double)long::max / 1000.0) return linsys::INVALID_ARGUMENT~;
     thread::sleep_ms((long)(interval * 1000.0));
     return cpu_percent_from(snap, pid);
 }
@@ -1488,54 +1630,8 @@ fn ulong? parse_proc_ulong(String path, String key) @private => @pool() {
         if (fields.len == 0) return linsys::PARSE_ERROR~;
         return fields[0].to_ulong();
     }
+    if (libc::ferror(file.file) != 0) return linsys::IO_ERROR~;
     return linsys::NOT_FOUND~;
-}
-
-<*
- Divide resident memory by total system RAM and multiply by 100.
- @param pid : `Process ID to inspect.`
- @return `Resident memory as a percentage of system RAM, or a fault.`
- @require pid > 0 : "pid must be positive"
-*>
-fn double? memory_percent(int pid) => @pool() {
-    String p        = string::tformat("/proc/%d/status", pid);
-    ulong vmrs      = parse_proc_ulong(p, "VmRSS")!;
-    ulong total_mem = parse_proc_ulong("/proc/meminfo", "MemTotal")!;
-    if (total_mem == 0) return 0.0;
-    return ((double)vmrs / (double)total_mem) * 100.0;
-}
-
-<*
- Read cumulative process I/O counts and bytes.
- @param pid : `Process ID to inspect.`
- @return `IoCounters, or a fault.`
- @require pid > 0 : "pid must be positive"
-*>
-fn IoCounters? io_counters(int pid) => @pool() {
-    IoCounters ioc = { };
-    String path    = string::tformat("/proc/%d/io", pid);
-    File file      = file::open(path, "r")!;
-    defer (void)file.close();
-
-    while (try line = io::treadline(&file)) {
-        String[] split = line.split(tmem, ":");
-        if (split.len < 2) {
-            linsys::push_error("iocounters::line", linsys::PARSE_ERROR);
-            continue;
-        }
-
-        String key = split[0].trim();
-        ulong v    = 0;
-        linsys::@try_field(v, split[1].trim().to_ulong(), "iocounters::value", 0);
-
-        switch (key) {
-            case "rchar": ioc.read_count = v;
-            case "wchar": ioc.write_count = v;
-            case "read_bytes": ioc.read_bytes = v;
-            case "write_bytes": ioc.write_bytes = v;
-        }
-    }
-    return ioc;
 }
 
 <*
@@ -1549,20 +1645,54 @@ constdef Signal : int {
     INT  = 2,
 }
 
+// Only individual processes with PID > 1 may be signaled.
+
 <*
- Deliver a Signal to the PID.
+ Deliver a Signal to a numeric PID greater than 1. For identity-checked signaling
+ use send_signal_id().
  @param pid : `Target process ID.`
  @param signal : `Signal to deliver.`
  @return `Success or a fault if the request fails.`
- @require pid > 1 : "cannot signal init process"
- @require pid > 0 : "pid must be positive"
 *>
 fn void? send_signal(int pid, Signal signal) {
+    if (pid <= 1) return linsys::INVALID_ARGUMENT~;
     if (posix::kill(pid, (CInt)signal) == 0) return;
     switch (libc::errno()) {
         case EPERM: return linsys::PERMISSION_DENIED~;
         case ESRCH: return linsys::NO_SUCH_PROCESS~;
-        default: return linsys::UNKNOWN~;
+        default:    return linsys::UNKNOWN~;
+    }
+}
+
+extern fn CInt _pidfd_open(CInt pid) @private;
+extern fn CInt _pidfd_signal(CInt fd, CInt signal) @private;
+
+// Signal a previously observed process, never a recycled PID.
+// On old kernels returns NOT_SUPPORTED.
+<*
+ Deliver a signal through a pidfd after verifying process identity. Requires kernel and
+ header support for pidfd; never falls back to numeric PID signaling.
+ @param id : `Previously captured process identity with PID greater than 1.`
+ @param signal : `Signal to deliver.`
+ @return `Success or a fault, including unsupported pidfd or a stale identity.`
+*>
+fn void? send_signal_id(ProcessId id, Signal signal) => @pool() {
+    if (id.pid <= 1) return linsys::INVALID_ARGUMENT~;
+
+    // A bind-mounted procfs can belong to a different PID namespace.
+    // Never use a PID from that procfs for a syscall in the caller's namespace.
+    String self = readlink_alloc(tmem, "/proc/self")!;
+    if (self.to_int()! != posix::getpid()) return linsys::NOT_SUPPORTED~;
+
+    CInt fd = _pidfd_open(id.pid);
+    if (fd < 0) return linsys::errno_to_fault()~;
+    defer (void)close(fd);
+
+    ProcContext ctx = open_identity(id)!;
+    defer close_proc_context(ctx);
+
+    if (_pidfd_signal(fd, (CInt)signal) != 0) {
+        return linsys::errno_to_fault()~;
     }
 }
 
@@ -1670,18 +1800,23 @@ fn int[]? children(Allocator allocator, int pid, bool recursive = false) => @poo
     List{int} queue;
     queue.init(tmem);
     queue.push(pid);
+    HashSet{int} seen;
+    seen.init(tmem);
+    seen.add(pid);
 
     while (queue.len() > 0) {
         int current = queue.pop()!;
 
         foreach (e : entries) {
-            if (e.ppid != current) continue;
+            if (e.ppid != current || !seen.add(e.pid)) continue;
 
             result.push(e.pid);
             if (recursive) queue.push(e.pid);
         }
     }
 
+    // Verify the target is still present in its original proc directory.
+    (void)process_id_helper(target)!;
     return result.to_array(allocator);
 }
 
@@ -1692,15 +1827,13 @@ fn int[]? children(Allocator allocator, int pid, bool recursive = false) => @poo
  @require pid > 0 : "pid must be positive"
 *>
 fn int? parent(int pid) => @pool() {
-    String path = string::tformat("/proc/%d/stat", pid);
-    File file   = file::open(path, "r")!;
-    defer (void)file.close();
-    char[4096] buf;
-    sz n            = file.read(&buf)!;
-    String stat     = (String)buf[:n];
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
+    String stat     = read_context_stat(ctx, tmem)!;
     String[] fields = parse_proc_stat_fields(tmem, stat)!;
+
     if (fields.len < 2) return linsys::PARSE_ERROR~;
-    return fields[1].to_int()!;
+    return fields[1].to_int();
 }
 
 <*
@@ -1710,6 +1843,7 @@ fn int? parent(int pid) => @pool() {
  @require pid > 0 : "pid must be positive"
 *>
 fn int? nice_get(int pid) {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
     libc::errno_set((Errno)0);
     CInt p    = libc::getpriority(libc::PRIO_PROCESS, pid);
     Errno err = libc::errno();
@@ -1719,7 +1853,7 @@ fn int? nice_get(int pid) {
         case ESRCH: return linsys::NICE_NO_SUCH_PROCESS~;
         case EPERM:
         case EACCES: return linsys::NICE_PERMISSION_DENIED~;
-        default: return linsys::NICE_INVALID~;
+        default:     return linsys::NICE_INVALID~;
     }
 }
 
@@ -1728,15 +1862,16 @@ fn int? nice_get(int pid) {
  @param pid : `Target process ID.`
  @param value : `Requested nice value from -20 to 19.`
  @return `Success or a fault if the request fails.`
- @require pid > 0 : "pid must be positive"
- @require value >= -20 && value <= 19 : "nice value must be in range -20..19"
 *>
 fn void? nice_set(int pid, int value) {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
+    if (value < -20 || value > 19) return linsys::INVALID_ARGUMENT~;
     if (libc::setpriority(libc::PRIO_PROCESS, pid, value) != 0) {
         switch (libc::errno()) {
             case ESRCH: return linsys::NICE_NO_SUCH_PROCESS~;
+            case EACCES:
             case EPERM: return linsys::NICE_PERMISSION_DENIED~;
-            default: return linsys::NICE_INVALID~;
+            default:    return linsys::NICE_INVALID~;
         }
     }
 }
@@ -1745,63 +1880,83 @@ struct CpuSet {
     ulong[16] bits;
 }
 
-extern fn CInt sched_setaffinity(CInt pid, usz cpusetsize, CpuSet* mask) @private;
-extern fn CInt sched_getaffinity(CInt pid, usz cpusetsize, CpuSet* mask) @private;
+extern fn CInt sched_setaffinity(CInt pid, usz cpusetsize, void* mask) @private;
+extern fn CInt sched_getaffinity(CInt pid, usz cpusetsize, void* mask) @private;
+
+fn fault affinity_fault() @private {
+    switch (libc::errno()) {
+        case ESRCH: return linsys::SCHED_NO_SUCH_PROCESS;
+        case EPERM:
+        case EACCES: return linsys::SCHED_PERMISSION_DENIED;
+        default:     return linsys::SCHED_INVALID;
+    }
+}
+
+fn CULong[]? affinity_mask(Allocator allocator, int pid) @private {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
+
+    usz bytes = 128;
+    while (bytes <= 128 * 1024) {
+        CULong[] mask = mem::alloc::alloc_array(allocator, CULong, (sz)(bytes / CULong::size));
+        mask[:mask.len] = 0;
+
+        if (sched_getaffinity(pid, bytes, mask.ptr) == 0) return mask;
+
+        fault err  = affinity_fault();
+        bool retry = libc::errno() == EINVAL;
+        mem::alloc::free(allocator, mask);
+        if (!retry) return err~;
+
+        bytes *= 2;
+    }
+
+    return linsys::INVALID_LENGTH~;
+}
 
 <*
- List allowed CPU indices.
+ List allowed CPU indices using a dynamically sized native CPU mask.
  @param allocator : `Allocator for the returned data.`
  @param pid : `Process ID to inspect.`
  @return `Allowed CPU indices in caller-allocated storage, or a fault.`
- @require pid > 0 : "pid must be positive"
 *>
-fn int[]? cpu_affinity_get(Allocator allocator, int pid) {
-    CpuSet cpu_set = { };
-    if (sched_getaffinity((CInt)pid, @sizeof(cpu_set), &cpu_set) != 0) {
-        switch (libc::errno()) {
-            case ESRCH: return linsys::SCHED_NO_SUCH_PROCESS~;
-            case EPERM: return linsys::SCHED_PERMISSION_DENIED~;
-            default: return linsys::SCHED_INVALID~;
+fn int[]? cpu_affinity_get(Allocator allocator, int pid) => @pool() {
+    CULong[] mask = affinity_mask(tmem, pid)!;
+    List{int} cpus;
+    cpus.init(allocator);
+    defer cpus.free();
+
+    const usz WORD_BITS = CULong::size * 8;
+    for (usz i = 0; i < mask.len * WORD_BITS; i++) {
+        if (mask[i / WORD_BITS] & ((CULong)1 << (i % WORD_BITS))) {
+            cpus.push((int)i);
         }
     }
 
-    int count = 0;
-    int[1024] tmp;
-    for (sz i = 0; i < 1024; i++) {
-        if (cpu_set.bits[i / 64] & (1UL << (i % 64))) {
-            tmp[count++] = (int)i;
-        }
-    }
-    int[] output = mem::alloc::alloc_array(allocator, int, count);
-    output[:count] = tmp[:count];
-    return output;
+    return cpus.to_array(allocator);
 }
 
 <*
  Replace the allowed CPU set.
  @param pid : `Target process ID.`
- @param cpus : `Allowed logical CPU indices in the range 0 through 1023.`
+ @param cpus : `Nonempty list of allowed logical CPU indices supported by the kernel mask.`
  @return `Success or a fault if the request fails.`
- @require pid > 0 : "pid must be positive"
- @require cpus.len > 0 : "cpu affinity must have at least one cpu"
 *>
-fn void? cpu_affinity_set(int pid, int[] cpus) {
-    CpuSet cpu_set = { };
+fn void? cpu_affinity_set(int pid, int[] cpus) => @pool() {
+    if (pid <= 0 || cpus.len == 0) return linsys::INVALID_ARGUMENT~;
+
+    CULong[] mask = affinity_mask(tmem, pid)!;
+    mask[:mask.len] = 0;
+
+    const usz WORD_BITS = CULong::size * 8;
     foreach (cpu : cpus) {
-        if (cpu < 0 || cpu >= 1024) {
-            return linsys::SCHED_INVALID~;
-        }
+        if (cpu < 0 || (usz)cpu >= mask.len * WORD_BITS) return linsys::SCHED_INVALID~;
 
         usz i = (usz)cpu;
-        cpu_set.bits[i / 64] |= (ulong)1 << (i % 64);
+        mask[i / WORD_BITS] |= (CULong)1 << (i % WORD_BITS);
     }
 
-    if (sched_setaffinity((CInt)pid, @sizeof(cpu_set), &cpu_set) != 0) {
-        switch (libc::errno()) {
-            case ESRCH: return linsys::SCHED_NO_SUCH_PROCESS~;
-            case EPERM: return linsys::SCHED_PERMISSION_DENIED~;
-            default: return linsys::SCHED_INVALID~;
-        }
+    if (sched_setaffinity(pid, mask.len * CULong::size, mask.ptr) != 0) {
+        return affinity_fault()~;
     }
 }
 
@@ -1899,8 +2054,7 @@ fn ThreadInfo[]? threads(Allocator allocator, int pid) => @pool() {
         String name = ((ZString)&entry.name).str_view();
 
         if (try int tid = name.to_int()) {
-            // should you use existing context??
-            CpuTimes? ct = cpu_times_threads(pid, tid);
+            CpuTimes? ct = cpu_times_thread_helper(ctx, tid);
             if (catch ct) continue;
 
             ti.push(
@@ -2008,18 +2162,36 @@ extern fn Passwd* getpwuid(uint uid);
  @require pid > 0 : "pid must be positive"
 *>
 fn String? username(Allocator allocator, int pid) => @pool() {
-    if (!exists(pid)) return linsys::NO_SUCH_PROCESS~;
-    ProcessInfo? p = info(tmem, pid);
-    if (catch p) return linsys::UNKNOWN~;
+    ProcContext ctx = open_proc_context(pid)!;
+    defer close_proc_context(ctx);
 
-    Passwd* pw = getpwuid((uint)p.uid);
+    CFile stream = open_proc_stream(ctx, "status")!;
+    defer (void)libc::fclose(stream);
 
-    if (pw == null) {
-        return linsys::USER_NOT_FOUND~;
+    String content = linsys::read_proc_stream(tmem, stream)!;
+    foreach (line : content.tsplit("\n")) {
+        if (!line.starts_with("Uid:")) continue;
+        String[] fields = linsys::split_whitespace(line["Uid:".len..]);
+        if (fields.len == 0) return linsys::PARSE_ERROR~;
+
+        uint uid     = fields[0].to_uint()!;
+        usz capacity = 256;
+        while (capacity <= 1024 * 1024) {
+            char[] buf = mem::alloc::alloc_array(tmem, char, (sz)capacity);
+            int result = _username(uid, buf.ptr, capacity);
+            if (result == 0) return ((ZString)buf.ptr).str_view().copy(allocator);
+            if (result == 1) return linsys::USER_NOT_FOUND~;
+            if (result < 0) return linsys::errno_to_fault()~;
+            capacity *= 2;
+        }
+
+        return linsys::INVALID_LENGTH~;
     }
 
-    return ((ZString)pw.pw_name).copy(allocator);
+    return linsys::NOT_FOUND~;
 }
+
+extern fn CInt _username(uint uid, char* buffer, usz capacity) @private;
 
 <*
  Time interval expressed in seconds and nanoseconds.
@@ -2047,49 +2219,35 @@ struct Stat {
     long[3] __glibc_reserved;
 }
 
-extern fn int stat(ZString path, Stat* statbuf) @private;
+extern fn CInt _tty_matches(CInt dirfd, ZString path, uint tty) @private;
 
 fn String? terminal_helper(Allocator allocator, ProcContext ctx) @private => @pool() {
-    CFile stream = open_proc_stream(ctx, "stat")!;
-    defer (void)libc::fclose(stream);
-
-    char[4096] buf;
-    ZString raw = libc::fgets(&buf, 4096, stream);
-
-    if (raw == null) return linsys::IO_ERROR~;
-
-    String content  = raw.str_view();
+    String content  = read_context_stat(ctx, tmem)!;
     String[] fields = parse_proc_stat_fields(tmem, content)!;
 
     if (fields.len <= 4) return linsys::PARSE_ERROR~;
 
     int tty_nr = fields[4].to_int()!;
-
     if (tty_nr == 0) return linsys::NO_TERMINAL~;
 
-    Stat stat;
+    // Resolve the target's /dev, not the caller's mount namespace.
+    String root = string::tformat("/proc/self/fd/%d/root", ctx.dirfd);
 
-    PathList list = io::path::ls(tmem, (Path)"/dev/pts/")!;
+    foreach (dir : (String[*]) { "/dev/pts", "/dev" }) {
+        String base    = string::tformat("%s%s", root, dir);
+        PathList? list = io::path::ls(tmem, (Path)base);
+        if (catch list) continue;
 
-    foreach (l : list) {
-        String device = string::tformat("/dev/pts/%s", l);
+        foreach (entry : list) {
+            String name = entry.file_tbasename()!;
+            if (dir == "/dev" && !name.starts_with("tty")) continue;
 
-        if (process::stat(device.zstr_tcopy(), &stat) != 0) continue;
+            String device = string::tformat("%s/%s", dir, name);
+            ZString path  = string::tformat("root%s", device).zstr_tcopy();
 
-        if (stat.st_rdev == (ulong)tty_nr) {
-            return device.copy(allocator);
-        }
-    }
-
-    foreach (l : io::path::ls(tmem, (Path)"/dev/")!) {
-        if (!l.contains("tty")) continue;
-
-        String device = string::tformat("/dev/%s", l);
-
-        if (process::stat(device.zstr_tcopy(), &stat) != 0) continue;
-
-        if (stat.st_rdev == (ulong)tty_nr) {
-            return device.copy(allocator);
+            if (_tty_matches(ctx.dirfd, path, (uint)tty_nr) == 1) {
+                return device.copy(allocator);
+            }
         }
     }
 
@@ -2333,52 +2491,105 @@ struct ProcessCgroup {
     String controllers;
     String path;
     String name;
+    int hierarchy;
 }
 
-// TODO: Recheck this
 <*
- Read the first valid cgroup entry. Release its allocated strings with the same allocator.
+ Read the unified cgroup v2 entry if present, otherwise the first valid v1 membership.
+ Release its allocated strings with the same allocator.
  @param allocator : `Allocator for the returned data.`
  @param pid : `Process ID to inspect.`
  @return `Cgroup entry with caller-owned strings, or a fault.`
  @require pid > 0 : "pid must be positive"
 *>
 fn ProcessCgroup? cgroup(Allocator allocator, int pid) => @pool() {
+    ProcessCgroup[] groups = cgroups(tmem, pid)!;
+    if (groups.len == 0) return linsys::NOT_FOUND~;
+
+    ProcessCgroup group = groups[0];
+    foreach (entry : groups) {
+        if (entry.hierarchy == 0) {
+            group = entry;
+            break;
+        }
+    }
+
+    return {
+        .controllers = group.controllers.copy(allocator),
+        .path = group.path.copy(allocator),
+        .name = group.name.copy(allocator),
+        .hierarchy = group.hierarchy,
+    };
+}
+
+<*
+ List all cgroup memberships reported for a process.
+ @param allocator : `Allocator for the returned data.`
+ @param pid : `Positive process ID to inspect.`
+ @return `Caller-owned cgroup memberships, or a fault. Release with free(allocator).`
+*>
+fn ProcessCgroup[]? cgroups(Allocator allocator, int pid) => @pool() {
     ProcContext ctx = open_proc_context(pid)!;
     defer close_proc_context(ctx);
 
     CFile stream = open_proc_stream(ctx, "cgroup")!;
     defer (void)libc::fclose(stream);
 
-    String content = linsys::read_proc_stream(tmem, stream)!;
+    return parse_cgroups(allocator, linsys::read_proc_stream(tmem, stream)!);
+}
 
-    foreach (line : content.tsplit("\n")) {
-        line = line.trim();
-
-        String[] fields = line.split(tmem, ":");
-        if (fields.len < 3) continue;
-
-        String controller  = fields[1].trim();
-        String cgroup_path = fields[2].trim();
-
-        if (cgroup_path.len == 0) continue;
-
-        ProcessCgroup result = { };
-        result.controllers = controller.copy(allocator);
-        result.path = cgroup_path.copy(allocator);
-
-        sz? slash = cgroup_path.rindex_of_char('/');
-        if (catch slash) {
-            result.name = cgroup_path.copy(allocator);
-        } else {
-            result.name = cgroup_path[slash + 1..].copy(allocator);
-        }
-
-        return result;
+fn ProcessCgroup[]? parse_cgroups(Allocator allocator, String content) @private => @pool() {
+    List{ProcessCgroup} groups;
+    groups.init(allocator);
+    bool transferred = false;
+    defer {
+        if (!transferred) foreach (group : groups) group.free(allocator);
+        groups.free();
     }
 
-    return linsys::NOT_FOUND~;
+    foreach (line : content.tsplit("\n")) {
+        if (line.len == 0) continue;
+
+        sz first    = line.index_of_char(':')!;
+        String rest = line[first + 1..];
+        sz second   = rest.index_of_char(':')!;
+
+        int hierarchy      = line[:first].to_int()!;
+        String controllers = rest[:second];
+        String path        = rest[second + 1..];
+        if (!path.starts_with("/")) return linsys::PARSE_ERROR~;
+
+        String name = path;
+        if (try sz slash = path.rindex_of_char('/')) {
+            if (slash + 1 < path.len) name = path[slash + 1..];
+        }
+
+        groups.push(
+            {
+                .controllers = controllers.copy(allocator),
+                .path = path.copy(allocator),
+                .name = name.copy(allocator),
+                .hierarchy = hierarchy,
+            }
+        );
+    }
+
+    ProcessCgroup[] result = groups.to_array(allocator);
+    transferred = true;
+    return result;
 }
+
+<*
+ Release the fields owned by this ProcessCgroup value.
+ @param allocator : `Allocator used to create the value.`
+*>
+fn void ProcessCgroup.free(self, Allocator allocator) => linsys::free_fields(self, allocator);
+
+<*
+ Free each element and the backing slice.
+ @param allocator : `Allocator used to create the value.`
+*>
+fn void ProcessCgroup[].free(self, Allocator allocator) => linsys::free_slice(self, allocator);
 
 <*
  Namespace type and inode number identifying a namespace instance.
@@ -2406,14 +2617,14 @@ fn Namespace? namespace_helper(ProcContext ctx, NamespaceType type) @private => 
     String name;
 
     switch (type) {
-        case NamespaceType.PID: name = "pid";
-        case NamespaceType.MOUNT: name = "mnt";
-        case NamespaceType.NET: name = "net";
-        case NamespaceType.IPC: name = "ipc";
-        case NamespaceType.UTS: name = "uts";
-        case NamespaceType.USER: name = "user";
+        case NamespaceType.PID:    name = "pid";
+        case NamespaceType.MOUNT:  name = "mnt";
+        case NamespaceType.NET:    name = "net";
+        case NamespaceType.IPC:    name = "ipc";
+        case NamespaceType.UTS:    name = "uts";
+        case NamespaceType.USER:   name = "user";
         case NamespaceType.CGROUP: name = "cgroup";
-        case NamespaceType.TIME: name = "time";
+        case NamespaceType.TIME:   name = "time";
     }
 
     String path   = string::tformat("ns/%s", name);
@@ -2485,6 +2696,7 @@ fn Namespace[]? namespaces(Allocator allocator, int pid) => @pool() {
 struct SchedulingInfo {
     SchedulingPolicy policy;
     int priority;
+    bool reset_on_fork;
 }
 
 <*
@@ -2510,7 +2722,7 @@ extern fn int sched_setparam(int pid, SchedParam* param);
 
 extern fn int sched_get_priority_max(int policy);
 extern fn int sched_get_priority_min(int policy);
-extern fn int sched_rr_get_interval(int pid, Timespec* interval);
+extern fn CInt _rr_interval(int pid, Timespec* interval) @private;
 
 <*
  Read scheduling policy and priority.
@@ -2518,6 +2730,7 @@ extern fn int sched_rr_get_interval(int pid, Timespec* interval);
  @return `SchedulingInfo, or a fault.`
 *>
 fn SchedulingInfo? scheduling(int pid) => @pool() {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
     int policy = sched_getscheduler(pid);
     if (policy < 0) return linsys::errno_to_fault()~;
 
@@ -2525,7 +2738,8 @@ fn SchedulingInfo? scheduling(int pid) => @pool() {
     if (sched_getparam(pid, &param) != 0) return linsys::errno_to_fault()~;
 
     SchedulingInfo result;
-    result.policy = (SchedulingPolicy)policy;
+    result.reset_on_fork = (policy & 0x40000000) != 0;
+    result.policy = (SchedulingPolicy)(policy & ~0x40000000);
     result.priority = param.sched_priority;
 
     return result;
@@ -2539,6 +2753,7 @@ fn SchedulingInfo? scheduling(int pid) => @pool() {
  @return `Success or a fault if the request fails.`
 *>
 fn void? set_scheduling(int pid, SchedulingPolicy policy, int priority) => @pool() {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
     PriorityRange range = priority_range(policy)!;
 
     if (priority < range.min || priority > range.max) return linsys::INVALID_ARGUMENT~;
@@ -2585,6 +2800,7 @@ fn PriorityRange? priority_range(SchedulingPolicy policy) => @pool() {
  @return `Success or a fault if the request fails.`
 *>
 fn void? set_priority(int pid, int priority) => @pool() {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
     SchedParam param;
     param.sched_priority = priority;
 
@@ -2597,9 +2813,10 @@ fn void? set_priority(int pid, int priority) => @pool() {
  @return `Timespec, or a fault.`
 *>
 fn Timespec? rr_interval(int pid) => @pool() {
+    if (pid <= 0) return linsys::INVALID_ARGUMENT~;
     Timespec interval;
 
-    if (sched_rr_get_interval(pid, &interval) != 0) return linsys::errno_to_fault()~;
+    if (_rr_interval(pid, &interval) != 0) return linsys::errno_to_fault()~;
 
     return interval;
 }
@@ -2811,3 +3028,72 @@ fn void test_process_memory_full_info() @test {
     assert(mfi.uss <= mfi.rss, "USS exceeds RSS");
 }
 
+
+fn void test_process_io_parser() @test {
+    IoCounters v = parse_io_counters(
+        "rchar: 8192\nwchar: 4096\nsyscr: 2\nsyscw: 3\nread_bytes: 4096\n"
+            "write_bytes: 2048\ncancelled_write_bytes: 1024\n"
+    )!!;
+    assert(v.read_count == 2 && v.write_count == 3);
+    assert(v.read_chars == 8192 && v.write_chars == 4096);
+    assert(v.read_bytes == 4096 && v.write_bytes == 2048);
+    assert(v.cancelled_write_bytes == 1024);
+}
+
+fn void test_process_snapshot_identity() @test {
+    CpuSnapshot a = { .proc_time = 1.0, .total_time = 100, .id = { 10, 100 } };
+    CpuSnapshot b = { .proc_time = 2.0, .total_time = 200, .id = { 10, 200 } };
+    if (catch err = cpu_percent_between(a, b)) {
+        assert(err == linsys::PROCESS_EXITED);
+    } else {
+        assert(false);
+    }
+
+    b.id = a.id;
+    assert(cpu_percent_between(a, b)!! == (double)system::clktck());
+}
+
+fn void test_process_cgroups_parser() @test {
+    linsys::@tracker(; Allocator alloc) {
+        ProcessCgroup[] groups = parse_cgroups(alloc, "4:cpu,cpuacct:/demo\n0::/a:b\n")!!;
+        defer groups.free(alloc);
+
+        assert(groups.len == 2);
+        assert(groups[0].hierarchy == 4 && groups[0].controllers == "cpu,cpuacct");
+        assert(groups[1].hierarchy == 0 && groups[1].path == "/a:b");
+    };
+}
+
+
+fn void test_process_affinity_get() @test {
+    linsys::@tracker(; Allocator alloc) {
+        int[] cpus = cpu_affinity_get(alloc, posix::getpid())!!;
+        defer mem::alloc::free(alloc, cpus);
+        assert(cpus.len > 0);
+        foreach (cpu : cpus) assert(cpu >= 0);
+    };
+}
+
+fn void test_process_signal_identity_rejects_wrong_start() @test {
+    ProcessId id = process_id(posix::getpid())!!;
+    id.start_ticks++;
+    // Invalid identity must be rejected before any signal is delivered.
+    if (catch err = open_identity(id)) {
+        assert(err == linsys::PROCESS_EXITED);
+    } else {
+        assert(false);
+    }
+}
+
+fn void test_process_cpu_percent_invalid_arguments() @test {
+    if (catch err = cpu_percent(0, 0.0)) {
+        assert(err == linsys::INVALID_ARGUMENT);
+    } else {
+        assert(false);
+    }
+    if (catch err = cpu_percent(posix::getpid(), -1.0)) {
+        assert(err == linsys::INVALID_ARGUMENT);
+    } else {
+        assert(false);
+    }
+}

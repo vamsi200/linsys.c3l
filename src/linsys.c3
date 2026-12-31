@@ -2,6 +2,7 @@ import std::os;
 import std::io::file;
 import std::collections::list;
 import libc;
+import std::math;
 
 faultdef
     NO_SUCH_PROCESS,
@@ -25,7 +26,8 @@ faultdef
     INVALID_ARGUMENT,
     USER_NOT_FOUND,
     ACCESS_DENIED,
-    INVALID_LENGTH;
+    INVALID_LENGTH,
+    COUNTER_RESET;
 
 macro void free_slice(slice, Allocator allocator) @private {
     $assert $defined(slice[0].free(allocator)) : "element type must have .free(Allocator)";
@@ -63,28 +65,30 @@ struct ErrorContext {
 tlocal ErrorContext* error_ctx = null;
 
 <*
- Start collecting field failures on this thread. Call free_errors() before starting another
- collection.
+ Start collecting field failures on this thread. Reinitialization releases the preceding
+ collection. Call free_errors() when finished.
  @param allocator : `Allocator for the thread-local error list.`
 *>
 fn void init_errors(Allocator allocator) {
+    free_errors();
     error_ctx = &error_ctx_storage;
     error_ctx.allocator = allocator;
     error_ctx.errors.init(allocator);
 }
 
 <*
- Record a field and fault if collection is enabled.
+ Record a field and fault if collection is enabled. The field name is copied.
  @param field : `Field name to include in the error list.`
  @param f : `Fault raised while reading the field.`
 *>
 fn void push_error(String field, fault f) @private {
     if (error_ctx == null) return;
-    error_ctx.errors.push({ field, f });
+    error_ctx.errors.push({ field.copy(error_ctx.allocator), f });
 }
 
 <*
- Borrow the current ErrorList pointer. Returns null when disabled.
+ Borrow the current ErrorList pointer. Returns null when disabled. Do not retain entries
+ after free_errors() or init_errors().
  @return `Borrowed error list, or null when collection is disabled.`
 *>
 fn ErrorList* list_errors() {
@@ -93,10 +97,11 @@ fn ErrorList* list_errors() {
 }
 
 <*
- Release the list and disable collection.
+ Release the list and its field strings, and disable collection.
 *>
 fn void free_errors() {
     if (error_ctx == null) return;
+    foreach (err : error_ctx.errors) mem::alloc::free(error_ctx.allocator, err.field);
     error_ctx.errors.free();
     error_ctx = null;
 }
@@ -152,7 +157,7 @@ fn TcpState tcp_state(String hex) @private {
         case "09": return TcpState.LAST_ACK;
         case "0A": return TcpState.LISTEN;
         case "0B": return TcpState.CLOSING;
-        default: return TcpState.UNKNOWN;
+        default:   return TcpState.UNKNOWN;
     }
 }
 
@@ -187,19 +192,54 @@ fn String ip_to_string_v6(Allocator allocator, uint128 ip) @private {
     );
 }
 
-fn uint parse_addr(String hex) @private {
-    uint i = (uint)hex.to_long(16) ?? 0;
-    return ((i & 0xFF) << 24) | ((i & 0xFF00) << 8) | ((i & 0xFF0000) >> 8) | ((i >> 24) & 0xFF);
+fn uint? parse_addr(String hex) @private {
+    if (hex.len != 8) return linsys::PARSE_ERROR~;
+
+    foreach (c : hex) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+            || (c >= 'A' && c <= 'F'))) return linsys::PARSE_ERROR~;
+    }
+
+    uint word = (uint)hex.to_ulong(16)!;
+
+    $if env::BIG_ENDIAN:
+        return word;
+    $else
+        return ((word & 0xFF) << 24) | ((word & 0xFF00) << 8) | ((word & 0xFF0000) >> 8)
+            | ((word >> 24) & 0xFF);
+    $endif
 }
 
-fn uint128 parse_addr6(String hex) @private {
-    if (hex.len != 32) return (uint128)0;
+fn uint128? parse_addr6(String hex) @private {
+    if (hex.len != 32) return linsys::PARSE_ERROR~;
+
     uint128 result = 0;
     for (int i = 0; i < 4; i++) {
-        uint word = (uint)(hex[i * 8:8].to_long(16) ?? 0);
-        result |= (uint128)word << (i * 32);
+        uint word = parse_addr(hex[i * 8:8])!;
+        result = (result << 32) | (uint128)word;
     }
+
     return result;
+}
+
+// Decode /proc/net's native-endian 32-bit words before allocating the string.
+fn String? parse_ip(Allocator allocator, String hex, bool is_v6) @private {
+    if (is_v6) return ip_to_string_v6(allocator, parse_addr6(hex)!);
+    return ip_to_string(allocator, parse_addr(hex)!);
+}
+
+fn bool valid_interval(double seconds) @private {
+    return math::is_finite(seconds) && seconds > 0.0;
+}
+
+fn ulong? checked_mul(ulong a, ulong b) @private {
+    if (b != 0 && a > ulong::max / b) return linsys::PARSE_ERROR~;
+    return a * b;
+}
+
+fn ulong? checked_add(ulong a, ulong b) @private {
+    if (a > ulong::max - b) return linsys::PARSE_ERROR~;
+    return a + b;
 }
 
 fn String? read_proc_stream(Allocator allocator, CFile stream) @private {
@@ -221,53 +261,37 @@ fn String? read_proc_stream(Allocator allocator, CFile stream) @private {
 }
 
 fn String? read_file(File file) @private {
-    char[4096] temp;
-    DString builder = dstring::new_with_capacity(tmem, 4096);
-
-    while (true) {
-        sz n = file.read(&temp)!;
-        if (n == 0) break;
-        builder.append(temp[:n]);
-    }
-
-    return builder.str_view();
+    return read_proc_stream(tmem, file.file);
 }
 
 fn String[] split_whitespace(String s) @private {
     List{String} parts;
     parts.init(tmem);
 
-    foreach (word : s.split(tmem, " ")) {
-        if (word.len > 0) parts.push(word);
+    usz start = 0;
+    for (usz i = 0; i < s.len; i++) {
+        char c = s[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' && c != '\f') continue;
+
+        if (i > start) parts.push(s[start:i - start]);
+        start = i + 1;
     }
 
+    if (start < s.len) parts.push(s[start..]);
     return parts.array_view();
 }
 
-fn ulong? read_ulong_file(String path) @private {
+fn ulong? read_ulong_file(String path) @private => @pool() {
     File file = file::open(path, "r")!;
     defer (void)file.close();
-    return io::treadline(&file)!.trim().to_ulong();
+
+    String content = read_file(file)!;
+    return content.trim().to_ulong();
 }
 
-fn ulong? read_total_cpu_time() @private => @pool() {
-    File file = file::open("/proc/stat", "r")!;
-    defer (void)file.close();
-    String line = linsys::read_file(file)!;
-
-    sz i = line.index_of("cpu ")!;
-    if (i == -1) return 0;
-
-    String[] split = linsys::split_whitespace(line[(i + 4)..].trim());
-
-    if (split.len < 8) return 0;
-
-    return split[0].to_ulong()! + split[1].to_ulong()! + split[2].to_ulong()!
-        + split[3].to_ulong()!
-        + split[4].to_ulong()!
-        + split[5].to_ulong()!
-        + split[6].to_ulong()!
-        + split[7].to_ulong()!;
+fn ulong? read_total_cpu_time() @private {
+    SystemCpuSnapshot snap = system::cpu_snapshot()!;
+    return snap.total;
 }
 
 fn fault errno_to_fault() @private {
@@ -279,6 +303,12 @@ fn fault errno_to_fault() @private {
         case ENOENT:
         case ESRCH:
             return linsys::NOT_FOUND;
+
+        case (Errno)38: // Linux ENOSYS
+            return linsys::NOT_SUPPORTED;
+
+        case EINVAL:
+            return linsys::INVALID_ARGUMENT;
 
         default:
             return linsys::IO_ERROR;
@@ -298,6 +328,85 @@ macro void @tracker(; @body(alloc)) {
         }
 
         tracker.print_report();
-        assert (!tracker.has_leaks());
+        assert(!tracker.has_leaks());
     };
+}
+
+
+fn void test_split_whitespace() @test {
+    @pool() {
+        String[] parts = split_whitespace("  a\tb\r\n  c ");
+        assert(parts.len == 3);
+        assert(parts[0] == "a" && parts[1] == "b" && parts[2] == "c");
+    };
+}
+
+fn void test_proc_ip_addresses() @test {
+    @pool() {
+        $if env::BIG_ENDIAN:
+            assert(parse_ip(tmem, "7F000001", false)!! == "127.0.0.1");
+            assert(parse_ip(tmem, "00000000000000000000000000000001", true)!! == "0:0:0:0:0:0:0:1");
+        $else
+            assert(parse_ip(tmem, "0100007F", false)!! == "127.0.0.1");
+            assert(parse_ip(tmem, "00000000000000000000000001000000", true)!! == "0:0:0:0:0:0:0:1");
+            assert(parse_ip(
+                tmem,
+                "B80D0120785634120000000001000000",
+                true
+            )!! == "2001:db8:1234:5678:0:0:0:1");
+        $endif
+
+        if (catch err = parse_ip(tmem, "Z100007F", false)) {
+            assert(err == linsys::PARSE_ERROR);
+        } else {
+            assert(false);
+        }
+        if (catch err = parse_ip(tmem, "0", true)) {
+            assert(err == linsys::PARSE_ERROR);
+        } else {
+            assert(false);
+        }
+    };
+}
+
+fn void test_error_context_reinit() @test {
+    @tracker(; Allocator alloc) {
+        init_errors(alloc);
+        defer free_errors();
+
+        push_error("field", PARSE_ERROR);
+        assert(list_errors().len() == 1);
+
+        init_errors(alloc);
+        assert(list_errors().len() == 0);
+    };
+}
+
+fn String unescape_mount_field(Allocator allocator, String input) @private {
+    char[] output = mem::alloc::alloc_array(allocator, char, input.len);
+
+    usz i = 0;
+    usz j = 0;
+
+    while (i < input.len) {
+        if (input[i] == '\\' && i + 3 < input.len) {
+            char a = input[i + 1];
+            char b = input[i + 2];
+            char c = input[i + 3];
+
+            if (a >= '0' && a <= '7' && b >= '0' && b <= '7' && c >= '0' && c <= '7') {
+                output[j++] = (char)(((a - '0') << 6) | ((b - '0') << 3) | (c - '0'));
+
+                i += 4;
+                continue;
+            }
+        }
+
+        output[j++] = input[i++];
+    }
+
+    String result = ((String)output[:j]).copy(allocator);
+    mem::alloc::free(allocator, output);
+
+    return result;
 }
